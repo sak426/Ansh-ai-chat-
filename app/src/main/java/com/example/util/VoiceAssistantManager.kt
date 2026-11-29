@@ -74,49 +74,55 @@ class VoiceAssistantManager(context: Context) {
         try {
             tts = TextToSpeech(appContext) { status ->
                 if (isReleased) return@TextToSpeech
-                if (status == TextToSpeech.SUCCESS) {
-                    ttsReady = true
-                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {
-                            _isSpeaking.value = true
-                        }
+                try {
+                    if (status == TextToSpeech.SUCCESS) {
+                        ttsReady = true
+                        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) {
+                                _isSpeaking.value = true
+                            }
 
-                        override fun onDone(utteranceId: String?) {
-                            if (utteranceId == finalUtteranceId) {
-                                val callback = onSpeechFinishedCallback
-                                finalUtteranceId = null
-                                activeSpeech = null
-                                activeSpeechUsedNetworkVoice = false
-                                onSpeechFinishedCallback = null
-                                _isSpeaking.value = false
-                                _speakingMessageId.value = null
-                                if (callback != null) {
-                                    mainHandler.post { if (!isReleased) callback() }
+                            override fun onDone(utteranceId: String?) {
+                                if (utteranceId == finalUtteranceId) {
+                                    val callback = onSpeechFinishedCallback
+                                    finalUtteranceId = null
+                                    activeSpeech = null
+                                    activeSpeechUsedNetworkVoice = false
+                                    onSpeechFinishedCallback = null
+                                    _isSpeaking.value = false
+                                    _speakingMessageId.value = null
+                                    if (callback != null) {
+                                        mainHandler.post { if (!isReleased) callback() }
+                                    }
                                 }
                             }
-                        }
 
-                        @Deprecated("Deprecated in Android API")
-                        override fun onError(utteranceId: String?) {
-                            handleTtsError(utteranceId)
-                        }
+                            @Deprecated("Deprecated in Android API")
+                            override fun onError(utteranceId: String?) {
+                                handleTtsError(utteranceId)
+                            }
 
-                        override fun onError(utteranceId: String?, errorCode: Int) {
-                            handleTtsError(utteranceId)
-                        }
-                    })
+                            override fun onError(utteranceId: String?, errorCode: Int) {
+                                handleTtsError(utteranceId)
+                            }
+                        })
 
-                    val queued = pendingSpeech
-                    pendingSpeech = null
-                    if (queued != null) {
-                        speak(queued.messageId, queued.rawText, queued.onComplete)
+                        val queued = pendingSpeech
+                        pendingSpeech = null
+                        if (queued != null) {
+                            speak(queued.messageId, queued.rawText, queued.onComplete)
+                        }
+                    } else {
+                        Log.w(TAG, "TextToSpeech initialization failed with status=$status")
                     }
-                } else {
-                    Log.w(TAG, "TextToSpeech initialization failed with status=$status")
+                } catch (t: Throwable) {
+                    ttsReady = false
+                    Log.e(TAG, "TextToSpeech init callback failed", t)
                 }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Unable to initialize TextToSpeech", e)
+        } catch (t: Throwable) {
+            ttsReady = false
+            Log.e(TAG, "Unable to initialize TextToSpeech", t)
         }
     }
 

@@ -60,25 +60,39 @@ fun AuthScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val credentialManagerResult = remember(context) {
+        runCatching { CredentialManager.create(context) }
+    }
+    val credentialManager = credentialManagerResult.getOrNull()
 
     var isLoading by remember { mutableStateOf(false) }
     var isAutoChecking by remember { mutableStateOf(true) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var errorMessage by remember {
+        mutableStateOf(
+            credentialManagerResult.exceptionOrNull()?.let {
+                "Sign-In initialization error: ${it.javaClass.simpleName}: ${it.message ?: "Unknown error"}"
+            }
+        )
+    }
 
     LaunchedEffect(Unit) {
-        attemptAutoSignIn(
-            context = context,
-            credentialManager = credentialManager,
-            onAuthSuccess = {
-                isAutoChecking = false
-                onAuthSuccess()
-            },
-            onUnauthenticated = {
-                isAutoChecking = false
-            },
-            scope = scope
-        )
+        try {
+            attemptAutoSignIn(
+                context = context,
+                credentialManager = credentialManager,
+                onAuthSuccess = {
+                    isAutoChecking = false
+                    onAuthSuccess()
+                },
+                onUnauthenticated = {
+                    isAutoChecking = false
+                },
+                scope = scope
+            )
+        } catch (t: Throwable) {
+            isAutoChecking = false
+            errorMessage = "Auto sign-in error: ${t.javaClass.simpleName}: ${t.message ?: "Unknown error"}"
+        }
     }
 
     Box(
