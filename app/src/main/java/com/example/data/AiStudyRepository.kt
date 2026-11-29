@@ -1,22 +1,28 @@
 package com.example.data
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Log
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.AspectRatio
-import com.google.firebase.ai.type.ImageConfig
-import com.google.firebase.ai.type.ImagePart
-import com.google.firebase.ai.type.ImageSize
-import com.google.firebase.ai.type.ResponseModality
+import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 
 enum class ImageAspectOption(val label: String) {
     SQUARE("1:1 Square"),
@@ -31,30 +37,76 @@ data class StreamedAiChunk(
 
 class AiStudyRepository {
 
-    private var cachedPromptKey: String? = null
-    private var cachedStudyTutorModel: GenerativeModel? = null
+    companion object {
+        private const val TAG = "AiStudyRepository"
+        const val PRIMARY_FREE_MODEL = "gemini-2.5-flash-lite"
+        const val FALLBACK_FREE_MODEL = "gemini-2.5-flash"
+        private const val POLLINATIONS_BASE_URL = "https://image.pollinations.ai/prompt/"
+        private const val MAX_IMAGE_BYTES = 15 * 1024 * 1024 // 15 MB safety cap
 
-    private fun getStudyTutorModel(customSystemPrompt: String): GenerativeModel {
-        val fullInstruction = buildFullSystemPrompt(customSystemPrompt)
-        if (cachedPromptKey == fullInstruction && cachedStudyTutorModel != null) {
-            return cachedStudyTutorModel!!
-        }
-        val model = Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            generationConfig = generationConfig {
-                temperature = 0.2f
-            },
-            tools = listOf(Tool.googleSearch()),
-            systemInstruction = content {
-                text(fullInstruction)
+        fun isQuotaOrRateLimitError(t: Throwable): Boolean {
+            val chain = generateSequence(t) { it.cause }
+            return chain.any { err ->
+                if (err is QuotaExceededException) return@any true
+                val msg = err.message.orEmpty().lowercase()
+                msg.contains("quota") ||
+                    msg.contains("resource_exhausted") ||
+                    msg.contains("rate limit") ||
+                    msg.contains("too many requests") ||
+                    msg.contains("429")
             }
-        )
-        cachedPromptKey = fullInstruction
-        cachedStudyTutorModel = model
+        }
+    }
+
+    private data class StudyModelKey(
+        val modelName: String,
+        val fullInstruction: String,
+        val enableWebSearch: Boolean
+    )
+
+    private val studyTutorModels = mutableMapOf<StudyModelKey, GenerativeModel>()
+
+    @Synchronized
+    private fun getStudyTutorModel(
+        modelName: String,
+        customSystemPrompt: String,
+        enableWebSearch: Boolean
+    ): GenerativeModel {
+        val fullInstruction = buildFullSystemPrompt(customSystemPrompt, enableWebSearch)
+        val key = StudyModelKey(modelName, fullInstruction, enableWebSearch)
+        studyTutorModels[key]?.let { return it }
+
+        val model = if (enableWebSearch) {
+            Firebase.ai.generativeModel(
+                modelName = modelName,
+                generationConfig = generationConfig {
+                    temperature = 0.2f
+                },
+                tools = listOf(Tool.googleSearch()),
+                systemInstruction = content {
+                    text(fullInstruction)
+                }
+            )
+        } else {
+            Firebase.ai.generativeModel(
+                modelName = modelName,
+                generationConfig = generationConfig {
+                    temperature = 0.2f
+                },
+                systemInstruction = content {
+                    text(fullInstruction)
+                }
+            )
+        }
+        // Keep cache bounded
+        if (studyTutorModels.size >= 8) {
+            studyTutorModels.clear()
+        }
+        studyTutorModels[key] = model
         return model
     }
 
-    private fun buildFullSystemPrompt(customSystemPrompt: String): String {
+    private fun buildFullSystemPrompt(customSystemPrompt: String, enableWebSearch: Boolean): String {
         val base = customSystemPrompt.trim().ifBlank { DEFAULT_ANSH_SYSTEM_PROMPT }
         return buildString {
             append(base)
@@ -62,13 +114,17 @@ class AiStudyRepository {
             append("- Tone: Always speak with complete respect, politeness, and kindness.\n")
             append("- Safety: Strictly refuse any illegal, harmful, abusive, dangerous, or unethical request without exception.\n")
             append("- Exact Language & Script Matching: Detect the user's exact language and script (English, Hindi Devanagari, Hinglish Latin, Bengali, Tamil, etc.) and always reply in that exact same language and script.\n")
-            append("- Accuracy & Web Verification: Use Google Search whenever unsure, needing up-to-date/real-time info, or verifying facts. For math and study problems, verify every step and formula carefully before concluding. Never guess.")
+            if (enableWebSearch) {
+                append("- Accuracy & Web Verification: Use Google Search whenever unsure, needing up-to-date/real-time info, or verifying facts. For math and study problems, verify every step and formula carefully before concluding. Never guess.")
+            } else {
+                append("- Accuracy: Double-check all facts, formulas, and math calculations step-by-step before giving the final answer. Never guess; if you are unsure of recent real-time events, politely suggest enabling Live Web Search.")
+            }
         }
     }
 
-    private val summarizerModel by lazy {
+    private fun createSummarizerModel(modelName: String): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
+            modelName = modelName,
             generationConfig = generationConfig {
                 temperature = 0.2f
             },
@@ -80,9 +136,11 @@ class AiStudyRepository {
                 )
             }
         )
-    }
 
-    private val adminAssistantModel by lazy {
+    private val primarySummarizerModel by lazy { createSummarizerModel(PRIMARY_FREE_MODEL) }
+    private val fallbackSummarizerModel by lazy { createSummarizerModel(FALLBACK_FREE_MODEL) }
+
+    private fun createAdminAssistantModel(modelName: String): GenerativeModel {
         val actionSchema = Schema.obj(
             properties = mapOf(
                 "actionType" to Schema.enumeration(
@@ -153,8 +211,8 @@ class AiStudyRepository {
             )
         )
 
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
+        return Firebase.ai.generativeModel(
+            modelName = modelName,
             generationConfig = generationConfig {
                 temperature = 0.1f
                 responseMimeType = "application/json"
@@ -176,48 +234,16 @@ class AiStudyRepository {
         )
     }
 
-    private val squareImageModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-nano-banana-2.1",
-            generationConfig = generationConfig {
-                responseModalities = listOf(ResponseModality.IMAGE)
-            }
-        )
-    }
-
-    private val landscapeImageModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-nano-banana-2.1",
-            generationConfig = generationConfig {
-                responseModalities = listOf(ResponseModality.IMAGE)
-                imageConfig = ImageConfig.builder()
-                    .setAspectRatio(AspectRatio.LANDSCAPE_16x9)
-                    .setImageSize(ImageSize.SIZE_1K)
-                    .build()
-            }
-        )
-    }
-
-    private val portraitImageModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-nano-banana-2.1",
-            generationConfig = generationConfig {
-                responseModalities = listOf(ResponseModality.IMAGE)
-                imageConfig = ImageConfig.builder()
-                    .setAspectRatio(AspectRatio.PORTRAIT_9x16)
-                    .setImageSize(ImageSize.SIZE_1K)
-                    .build()
-            }
-        )
-    }
+    private val primaryAdminAssistantModel by lazy { createAdminAssistantModel(PRIMARY_FREE_MODEL) }
+    private val fallbackAdminAssistantModel by lazy { createAdminAssistantModel(FALLBACK_FREE_MODEL) }
 
     fun streamStudyAnswer(
         recentHistory: List<ChatMessage>,
         userPrompt: String,
         homeworkBitmap: Bitmap?,
-        customSystemPrompt: String = DEFAULT_ANSH_SYSTEM_PROMPT
+        customSystemPrompt: String = DEFAULT_ANSH_SYSTEM_PROMPT,
+        enableWebSearch: Boolean = false
     ): Flow<StreamedAiChunk> = flow {
-        val model = getStudyTutorModel(customSystemPrompt)
         // Ensure Gemini multi-turn history strictly alternates user -> model, starts with user,
         // and ends with model so retries after offline/failed messages never trigger API 400 errors.
         val normalizedHistory = mutableListOf<Pair<String, String>>()
@@ -239,7 +265,6 @@ class AiStudyRepository {
         val historyContent = normalizedHistory.takeLast(10).map { (role, text) ->
             content(role = role) { text(text) }
         }
-        val chat = model.startChat(history = historyContent)
         val inputContent = content("user") {
             if (homeworkBitmap != null) {
                 image(homeworkBitmap)
@@ -249,46 +274,99 @@ class AiStudyRepository {
             }
             text(effectivePrompt)
         }
-        val accumulated = StringBuilder()
-        val seenUrls = LinkedHashSet<String>()
-        val discoveredSources = mutableListOf<SearchSource>()
 
-        withTimeout(65_000L) {
-            chat.sendMessageStream(inputContent).collect { chunk ->
-                val part = chunk.text.orEmpty()
-                if (part.isNotEmpty()) {
-                    accumulated.append(part)
-                }
+        val modelsToTry = listOf(PRIMARY_FREE_MODEL, FALLBACK_FREE_MODEL)
+        var lastError: Exception? = null
 
-                // Extract Google Search grounding sources if present
-                val groundingChunks = chunk.candidates.firstOrNull()
-                    ?.groundingMetadata
-                    ?.groundingChunks
-                    .orEmpty()
+        for ((index, modelName) in modelsToTry.withIndex()) {
+            val accumulated = StringBuilder()
+            val seenUrls = LinkedHashSet<String>()
+            val discoveredSources = mutableListOf<SearchSource>()
+            var emittedAny = false
 
-                var sourcesAdded = false
-                for (gChunk in groundingChunks) {
-                    val web = gChunk.web ?: continue
-                    val uri = web.uri?.trim().orEmpty()
-                    if ((uri.startsWith("https://") || uri.startsWith("http://")) && seenUrls.add(uri)) {
-                        if (discoveredSources.size < 8) {
-                            val title = web.title?.trim()?.takeIf { it.isNotBlank() } ?: uri
-                            discoveredSources.add(SearchSource(title = title, url = uri))
-                            sourcesAdded = true
+            try {
+                val model = getStudyTutorModel(
+                    modelName = modelName,
+                    customSystemPrompt = customSystemPrompt,
+                    enableWebSearch = enableWebSearch
+                )
+                val chat = model.startChat(history = historyContent)
+
+                withTimeout(65_000L) {
+                    chat.sendMessageStream(inputContent).collect { chunk ->
+                        val part = chunk.text.orEmpty()
+                        if (part.isNotEmpty()) {
+                            accumulated.append(part)
+                        }
+
+                        // Extract Google Search grounding sources if web search was enabled
+                        val groundingChunks = if (enableWebSearch) {
+                            chunk.candidates.firstOrNull()
+                                ?.groundingMetadata
+                                ?.groundingChunks
+                                .orEmpty()
+                        } else {
+                            emptyList()
+                        }
+
+                        var sourcesAdded = false
+                        for (gChunk in groundingChunks) {
+                            val web = gChunk.web ?: continue
+                            val uri = web.uri?.trim().orEmpty()
+                            if ((uri.startsWith("https://") || uri.startsWith("http://")) && seenUrls.add(uri)) {
+                                if (discoveredSources.size < 8) {
+                                    val title = web.title?.trim()?.takeIf { it.isNotBlank() } ?: uri
+                                    discoveredSources.add(SearchSource(title = title, url = uri))
+                                    sourcesAdded = true
+                                }
+                            }
+                        }
+
+                        if (part.isNotEmpty() || sourcesAdded) {
+                            emittedAny = true
+                            emit(
+                                StreamedAiChunk(
+                                    text = accumulated.toString(),
+                                    sources = discoveredSources.toList()
+                                )
+                            )
                         }
                     }
                 }
-
-                if (part.isNotEmpty() || sourcesAdded) {
-                    emit(
-                        StreamedAiChunk(
-                            text = accumulated.toString(),
-                            sources = discoveredSources.toList()
-                        )
-                    )
+                return@flow
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                val canRetryFallback = index < modelsToTry.lastIndex && !emittedAny
+                if (canRetryFallback) {
+                    Log.w(TAG, "Primary model $modelName failed; falling back to ${modelsToTry[index + 1]}", e)
+                    continue
                 }
+                throw mapFriendlyAiError(e, enableWebSearch)
             }
         }
+
+        if (lastError != null) {
+            throw mapFriendlyAiError(lastError, enableWebSearch)
+        }
+    }
+
+    private fun mapFriendlyAiError(e: Exception, enableWebSearch: Boolean): Exception {
+        if (isQuotaOrRateLimitError(e)) {
+            return if (enableWebSearch) {
+                IllegalStateException(
+                    "Live Web Search quota limit reached. Please turn off Live Web Search or wait 1 minute and try again.",
+                    e
+                )
+            } else {
+                IllegalStateException(
+                    "Free tier rate limit reached. Please wait 1 minute and try again.",
+                    e
+                )
+            }
+        }
+        return e
     }
 
     suspend fun runAdminAssistant(
@@ -308,9 +386,19 @@ class AiStudyRepository {
             append(instruction.trim())
         }
 
-        val response = withTimeout(60_000L) {
-            adminAssistantModel.generateContent(prompt)
+        val response = try {
+            withTimeout(60_000L) {
+                primaryAdminAssistantModel.generateContent(prompt)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Primary admin model $PRIMARY_FREE_MODEL failed; falling back to $FALLBACK_FREE_MODEL", e)
+            withTimeout(60_000L) {
+                fallbackAdminAssistantModel.generateContent(prompt)
+            }
         }
+
         val rawJson = response.text?.trim()
             ?: throw IllegalStateException("Admin AI Assistant returned an empty response.")
 
@@ -369,8 +457,23 @@ class AiStudyRepository {
             append("Summarize the following study notes into clear bullet points:\n\n")
             append(noteContent.trim())
         }
-        val response = withTimeout(60_000L) {
-            summarizerModel.generateContent(prompt)
+        val response = try {
+            withTimeout(60_000L) {
+                primarySummarizerModel.generateContent(prompt)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Primary summarizer $PRIMARY_FREE_MODEL failed; falling back to $FALLBACK_FREE_MODEL", e)
+            try {
+                withTimeout(60_000L) {
+                    fallbackSummarizerModel.generateContent(prompt)
+                }
+            } catch (fallbackErr: CancellationException) {
+                throw fallbackErr
+            } catch (fallbackErr: Exception) {
+                throw mapFriendlyAiError(fallbackErr, enableWebSearch = false)
+            }
         }
         return response.text?.trim()?.takeIf { it.isNotEmpty() }
             ?: throw IllegalStateException("Gemini returned an empty summary.")
@@ -379,18 +482,82 @@ class AiStudyRepository {
     suspend fun generateEducationalImage(
         prompt: String,
         aspectOption: ImageAspectOption
-    ): Bitmap? {
-        val model = when (aspectOption) {
-            ImageAspectOption.SQUARE -> squareImageModel
-            ImageAspectOption.LANDSCAPE -> landscapeImageModel
-            ImageAspectOption.PORTRAIT -> portraitImageModel
+    ): Bitmap? = withTimeout(60_000L) {
+        withContext(Dispatchers.IO) {
+            val cleanPrompt = prompt.trim().take(500)
+            require(cleanPrompt.isNotEmpty()) { "Prompt cannot be empty." }
+
+            val (width, height) = when (aspectOption) {
+                ImageAspectOption.SQUARE -> 1024 to 1024
+                ImageAspectOption.LANDSCAPE -> 1280 to 720
+                ImageAspectOption.PORTRAIT -> 720 to 1280
+            }
+
+            val encodedPrompt = URLEncoder.encode(cleanPrompt, "UTF-8").replace("+", "%20")
+            val initialUrl = "${POLLINATIONS_BASE_URL}${encodedPrompt}?width=${width}&height=${height}&nologo=true"
+
+            val imageBytes = fetchImageBytes(initialUrl)
+            BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
+                ?: throw IllegalStateException("Unable to decode generated image. Please try another prompt.")
         }
-        val response = withTimeout(60_000L) {
-            model.generateContent(prompt)
+    }
+
+    private fun fetchImageBytes(initialUrl: String): ByteArray {
+        var currentUrl = initialUrl
+        var redirects = 0
+        val maxRedirects = 5
+
+        while (redirects <= maxRedirects) {
+            val connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 25_000
+                readTimeout = 50_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "AnshAIChat-Android/1.0")
+                setRequestProperty("Accept", "image/*")
+            }
+
+            try {
+                val statusCode = connection.responseCode
+                if (statusCode in listOf(301, 302, 303, 307, 308)) {
+                    val location = connection.getHeaderField("Location")
+                        ?: throw IOException("Image server returned redirect without Location header.")
+                    currentUrl = URL(URL(currentUrl), location).toString()
+                    redirects++
+                    continue
+                }
+
+                if (statusCode == 429) {
+                    throw IllegalStateException("Free image generator is temporarily busy. Please wait 1 minute and try again.")
+                }
+
+                if (statusCode !in 200..299) {
+                    throw IOException("Image generator returned HTTP $statusCode. Please try again shortly.")
+                }
+
+                connection.inputStream.use { input ->
+                    val output = ByteArrayOutputStream()
+                    val buffer = ByteArray(16 * 1024)
+                    var total = 0
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        total += read
+                        if (total > MAX_IMAGE_BYTES) {
+                            throw IOException("Generated image exceeded maximum supported size.")
+                        }
+                        output.write(buffer, 0, read)
+                    }
+                    val bytes = output.toByteArray()
+                    if (bytes.isEmpty()) {
+                        throw IOException("Image server returned empty image data.")
+                    }
+                    return bytes
+                }
+            } finally {
+                connection.disconnect()
+            }
         }
-        val imagePart = response.candidates.firstOrNull()
-            ?.content?.parts?.filterIsInstance<ImagePart>()
-            ?.firstOrNull()
-        return imagePart?.image
+        throw IOException("Too many redirects while fetching generated image.")
     }
 }

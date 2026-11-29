@@ -14,7 +14,6 @@ import com.example.data.AiStudyRepository
 import com.example.data.ImageAspectOption
 import com.example.data.StudySparkRepository
 import com.example.util.ImageUtils
-import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -94,17 +93,12 @@ class ImageGenViewModel(
                 _uiState.value = ImageGenUiState.Error(
                     "Image generation timed out after 60 seconds. Please try again."
                 )
-            } catch (e: QuotaExceededException) {
-                Log.e(TAG, "Image generation quota exceeded", e)
-                _uiState.value = ImageGenUiState.Error(
-                    "Image generation rate limit or quota reached. Please try again later."
-                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Image generation failed", e)
                 _uiState.value = ImageGenUiState.Error(
-                    e.localizedMessage ?: "Image generation failed."
+                    e.localizedMessage ?: "Image generation failed. Please check your internet connection and try again."
                 )
             }
         }

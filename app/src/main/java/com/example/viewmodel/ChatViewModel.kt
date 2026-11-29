@@ -41,6 +41,7 @@ data class ChatComposerState(
     val isGenerating: Boolean = false,
     val streamingReply: String = "",
     val streamingSources: List<SearchSource> = emptyList(),
+    val isWebSearchEnabled: Boolean = false,
     val errorMessage: String? = null
 )
 
@@ -186,6 +187,19 @@ class ChatViewModel(
         _composerState.update { it.copy(errorMessage = null) }
     }
 
+    fun toggleWebSearch() {
+        _composerState.update {
+            it.copy(
+                isWebSearchEnabled = !it.isWebSearchEnabled,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun setWebSearchEnabled(enabled: Boolean) {
+        _composerState.update { it.copy(isWebSearchEnabled = enabled) }
+    }
+
     fun sendQuestion(
         rawPrompt: String,
         dailyChatLimit: Int,
@@ -195,6 +209,7 @@ class ChatViewModel(
         if (current.isGenerating) return
 
         val bitmap = current.pendingBitmap
+        val webSearchEnabled = current.isWebSearchEnabled
         val prompt = rawPrompt.trim()
         if (prompt.isEmpty() && bitmap == null) return
 
@@ -266,7 +281,8 @@ class ChatViewModel(
                     recentHistory = historySnapshot,
                     userPrompt = displayPrompt,
                     homeworkBitmap = bitmap,
-                    customSystemPrompt = customSystemPrompt
+                    customSystemPrompt = customSystemPrompt,
+                    enableWebSearch = webSearchEnabled
                 ).collect { chunk ->
                     finalAnswer = chunk.text
                     finalSources = chunk.sources
@@ -323,12 +339,19 @@ class ChatViewModel(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Study chat failed", e)
+                val friendlyError = when {
+                    webSearchEnabled && AiStudyRepository.isQuotaOrRateLimitError(e) ->
+                        "Live Web Search quota limit reached. Please turn off Live Web Search or wait 1 minute and try again."
+                    AiStudyRepository.isQuotaOrRateLimitError(e) ->
+                        "Free tier rate limit reached. Please wait 1 minute and try again."
+                    else -> e.localizedMessage ?: "Failed to get AI explanation."
+                }
                 _composerState.update {
                     it.copy(
                         isGenerating = false,
                         streamingReply = "",
                         streamingSources = emptyList(),
-                        errorMessage = e.localizedMessage ?: "Failed to get AI explanation."
+                        errorMessage = friendlyError
                     )
                 }
             }
