@@ -11,6 +11,9 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.R
 import com.example.data.AiStudyRepository
 import com.example.data.ChatMessage
+import com.example.data.ChatThread
+import com.example.data.DEFAULT_ANSH_SYSTEM_PROMPT
+import com.example.data.SearchSource
 import com.example.data.StudySparkRepository
 import com.example.data.UiState
 import com.example.util.ImageUtils
@@ -24,16 +27,20 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+const val LEGACY_THREAD_ID = "__legacy__"
+
 data class ChatComposerState(
     val pendingBitmap: Bitmap? = null,
     val isGenerating: Boolean = false,
     val streamingReply: String = "",
+    val streamingSources: List<SearchSource> = emptyList(),
     val errorMessage: String? = null
 )
 
@@ -43,25 +50,129 @@ class ChatViewModel(
     private val currentUserId: String
 ) : ViewModel() {
 
-    val messagesState: StateFlow<UiState<List<ChatMessage>>> = repository.observeChatMessages(currentUserId)
-        .map<List<ChatMessage>, UiState<List<ChatMessage>>> { UiState.Success(it) }
+    private val _activeThreadId = MutableStateFlow<String?>(null)
+    val activeThreadId: StateFlow<String?> = _activeThreadId.asStateFlow()
+
+    val chatThreads: StateFlow<List<ChatThread>> = repository.observeChatThreads(currentUserId)
         .catch { error ->
             val firestoreError = generateSequence(error) { it.cause }
                 .filterIsInstance<FirebaseFirestoreException>()
                 .firstOrNull()
             if (firestoreError == null && error is CancellationException) throw error
-            val root = firestoreError ?: error
-            Log.w(TAG, "Error observing chat history", root)
-            emit(UiState.Error(root.message ?: "Failed to load chat history"))
+            Log.w(TAG, "Error observing chat threads", firestoreError ?: error)
+            emit(emptyList())
         }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
-            initialValue = UiState.Loading
+            initialValue = emptyList()
         )
+
+    private val allMessagesState: StateFlow<UiState<List<ChatMessage>>> =
+        repository.observeChatMessages(currentUserId)
+            .map<List<ChatMessage>, UiState<List<ChatMessage>>> { UiState.Success(it) }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val root = firestoreError ?: error
+                Log.w(TAG, "Error observing chat history", root)
+                emit(UiState.Error(root.message ?: "Failed to load chat history"))
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                initialValue = UiState.Loading
+            )
+
+    val hasLegacyMessages: StateFlow<Boolean> = allMessagesState
+        .map { state ->
+            (state as? UiState.Success)?.data?.any { it.threadId.isBlank() } == true
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = false
+        )
+
+    val messagesState: StateFlow<UiState<List<ChatMessage>>> = combine(
+        allMessagesState,
+        activeThreadId
+    ) { state, selectedThread ->
+        when (state) {
+            is UiState.Loading -> UiState.Loading
+            is UiState.Error -> state
+            is UiState.Success -> {
+                val filtered = when (selectedThread) {
+                    null -> emptyList()
+                    LEGACY_THREAD_ID -> state.data.filter { it.threadId.isBlank() }
+                    else -> state.data.filter { it.threadId == selectedThread }
+                }
+                UiState.Success(filtered)
+            }
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+        initialValue = UiState.Success(emptyList())
+    )
 
     private val _composerState = MutableStateFlow(ChatComposerState())
     val composerState: StateFlow<ChatComposerState> = _composerState.asStateFlow()
+
+    private val _latestCompletedReply = MutableStateFlow<Pair<String, String>?>(null)
+    val latestCompletedReply: StateFlow<Pair<String, String>?> = _latestCompletedReply.asStateFlow()
+
+    fun consumeLatestCompletedReply() {
+        _latestCompletedReply.value = null
+    }
+
+    fun toggleMessageFeedback(message: ChatMessage, targetFeedback: String) {
+        if (message.id.isBlank() || message.role != "model") return
+        val nextFeedback = if (message.feedback == targetFeedback) "" else targetFeedback
+        viewModelScope.launch {
+            val result = repository.updateChatMessageFeedback(
+                userId = currentUserId,
+                messageId = message.id,
+                feedback = nextFeedback
+            )
+            if (result.isFailure) {
+                _composerState.update {
+                    it.copy(
+                        errorMessage = result.exceptionOrNull()?.localizedMessage
+                            ?: "Could not save response rating."
+                    )
+                }
+            }
+        }
+    }
+
+    fun startNewChat() {
+        _activeThreadId.value = null
+        _composerState.update { it.copy(pendingBitmap = null, errorMessage = null) }
+    }
+
+    fun selectThread(threadId: String?) {
+        _activeThreadId.value = threadId
+        _composerState.update { it.copy(errorMessage = null) }
+    }
+
+    fun deleteThread(threadId: String) {
+        viewModelScope.launch {
+            val actualId = if (threadId == LEGACY_THREAD_ID) "" else threadId
+            val result = repository.deleteChatThread(currentUserId, actualId)
+            if (result.isSuccess) {
+                if (_activeThreadId.value == threadId) {
+                    _activeThreadId.value = null
+                }
+            } else {
+                _composerState.update {
+                    it.copy(errorMessage = result.exceptionOrNull()?.localizedMessage ?: "Unable to delete chat.")
+                }
+            }
+        }
+    }
 
     fun attachHomeworkPhoto(bitmap: Bitmap) {
         _composerState.update { it.copy(pendingBitmap = bitmap, errorMessage = null) }
@@ -75,7 +186,11 @@ class ChatViewModel(
         _composerState.update { it.copy(errorMessage = null) }
     }
 
-    fun sendQuestion(rawPrompt: String, dailyChatLimit: Int) {
+    fun sendQuestion(
+        rawPrompt: String,
+        dailyChatLimit: Int,
+        customSystemPrompt: String = DEFAULT_ANSH_SYSTEM_PROMPT
+    ) {
         val current = _composerState.value
         if (current.isGenerating) return
 
@@ -94,12 +209,13 @@ class ChatViewModel(
                     pendingBitmap = null,
                     isGenerating = true,
                     streamingReply = "",
+                    streamingSources = emptyList(),
                     errorMessage = null
                 )
             }
 
             try {
-                // Atomically verify & consume 1 daily study question credit in Firestore (resets at midnight)
+                // Atomically verify & consume 1 daily study question credit (VIP unlimited skips cap)
                 val quotaResult = repository.consumeDailyUsageCredit(
                     userId = currentUserId,
                     isChat = true,
@@ -110,6 +226,18 @@ class ChatViewModel(
                         ?: IllegalStateException("Daily study question limit reached. Come back tomorrow!")
                 }
 
+                // Ensure a thread exists for this conversation
+                var resolvedThreadId = _activeThreadId.value
+                if (resolvedThreadId == null) {
+                    val threadTitle = displayPrompt.replace("\n", " ").take(48)
+                    val createResult = repository.createChatThread(currentUserId, threadTitle)
+                    resolvedThreadId = createResult.getOrElse { err ->
+                        throw err
+                    }
+                    _activeThreadId.value = resolvedThreadId
+                }
+                val storageThreadId = if (resolvedThreadId == LEGACY_THREAD_ID) "" else resolvedThreadId
+
                 val previewBase64 = if (bitmap != null) {
                     withContext(Dispatchers.Default) {
                         ImageUtils.bitmapToBase64(bitmap, maxDimension = 360, quality = 72)
@@ -118,11 +246,11 @@ class ChatViewModel(
                     null
                 }
 
-                // Persist student message to Firestore
                 val saveUserResult = repository.addChatMessage(
                     userId = currentUserId,
                     role = "user",
                     text = displayPrompt,
+                    threadId = storageThreadId,
                     hasImage = bitmap != null,
                     imagePreviewBase64 = previewBase64
                 )
@@ -131,38 +259,64 @@ class ChatViewModel(
                         ?: IllegalStateException("Could not save your message.")
                 }
 
-                // Stream Gemini answer
                 var finalAnswer = ""
+                var finalSources = emptyList<SearchSource>()
+
                 aiRepository.streamStudyAnswer(
                     recentHistory = historySnapshot,
                     userPrompt = displayPrompt,
-                    homeworkBitmap = bitmap
-                ).collect { partial ->
-                    finalAnswer = partial
-                    _composerState.update { it.copy(streamingReply = partial) }
+                    homeworkBitmap = bitmap,
+                    customSystemPrompt = customSystemPrompt
+                ).collect { chunk ->
+                    finalAnswer = chunk.text
+                    finalSources = chunk.sources
+                    _composerState.update {
+                        it.copy(
+                            streamingReply = chunk.text,
+                            streamingSources = chunk.sources
+                        )
+                    }
                 }
 
                 if (finalAnswer.isBlank()) {
-                    throw IllegalStateException("Gemini returned an empty response. Please try again.")
+                    throw IllegalStateException("Ansh AI returned an empty response. Please try again.")
                 }
 
-                repository.addChatMessage(
+                val savedReplyId = repository.addChatMessage(
                     userId = currentUserId,
                     role = "model",
                     text = finalAnswer,
-                    hasImage = false
-                )
+                    threadId = storageThreadId,
+                    hasImage = false,
+                    sources = finalSources
+                ).getOrNull().orEmpty()
+
+                if (storageThreadId.isNotBlank()) {
+                    repository.updateChatThreadActivity(
+                        userId = currentUserId,
+                        threadId = storageThreadId,
+                        preview = finalAnswer.take(140),
+                        incrementBy = 2L
+                    )
+                }
 
                 _composerState.update {
-                    it.copy(isGenerating = false, streamingReply = "", errorMessage = null)
+                    it.copy(
+                        isGenerating = false,
+                        streamingReply = "",
+                        streamingSources = emptyList(),
+                        errorMessage = null
+                    )
                 }
+                _latestCompletedReply.value = (savedReplyId.ifBlank { "reply_${System.currentTimeMillis()}" }) to finalAnswer
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Gemini study response timed out", e)
                 _composerState.update {
                     it.copy(
                         isGenerating = false,
                         streamingReply = "",
-                        errorMessage = "Response timed out after 60 seconds. Please try again."
+                        streamingSources = emptyList(),
+                        errorMessage = "Response timed out. Please try again."
                     )
                 }
             } catch (e: CancellationException) {
@@ -173,6 +327,7 @@ class ChatViewModel(
                     it.copy(
                         isGenerating = false,
                         streamingReply = "",
+                        streamingSources = emptyList(),
                         errorMessage = e.localizedMessage ?: "Failed to get AI explanation."
                     )
                 }
@@ -183,7 +338,9 @@ class ChatViewModel(
     fun clearHistory() {
         viewModelScope.launch {
             val result = repository.clearChatHistory(currentUserId)
-            if (result.isFailure) {
+            if (result.isSuccess) {
+                _activeThreadId.value = null
+            } else {
                 _composerState.update {
                     it.copy(errorMessage = result.exceptionOrNull()?.localizedMessage ?: "Unable to clear chat.")
                 }

@@ -59,6 +59,8 @@ class StudySparkRepository(
                         put("photoUrl", safePhoto)
                     }
                     put("blocked", false)
+                    put("banReason", "")
+                    put("vipUnlimited", false)
                     put("chatCount", 0L)
                     put("imageGenCount", 0L)
                     put("noteCount", 0L)
@@ -147,8 +149,8 @@ class StudySparkRepository(
     }
 
     /**
-     * Atomically verifies and consumes 1 daily AI credit (chat question or image generation)
-     * in Firestore. Automatically resets daily counters when the local calendar date passes midnight.
+     * Atomically verifies and consumes 1 daily AI credit in Firestore.
+     * Skips daily limit rejection for VIP Unlimited users while still recording usage analytics.
      */
     suspend fun consumeDailyUsageCredit(
         userId: String,
@@ -167,6 +169,7 @@ class StudySparkRepository(
                 if (!snapshot.exists()) {
                     throw IllegalStateException("Profile is still syncing. Please try again in a moment.")
                 }
+                val isVip = snapshot.getBoolean("vipUnlimited") == true
                 val storedDate = snapshot.getString("usageDate").orEmpty()
                 val isNewDay = storedDate != todayKey
                 val currentDailyChat = if (isNewDay) 0L else (snapshot.getLong("dailyChatCount") ?: 0L)
@@ -175,7 +178,7 @@ class StudySparkRepository(
                 val currentTotalImage = snapshot.getLong("imageGenCount") ?: 0L
 
                 val currentUsed = if (isChat) currentDailyChat.toInt() else currentDailyImage.toInt()
-                if (currentUsed >= dailyLimit) {
+                if (!isVip && currentUsed >= dailyLimit) {
                     val itemLabel = if (isChat) "study questions" else "AI images"
                     throw DailyLimitReachedException(
                         "You've reached today's limit of $dailyLimit $itemLabel. Please come back tomorrow after midnight!"
@@ -239,7 +242,113 @@ class StudySparkRepository(
         }
     }
 
-    // --- CHAT HISTORY ---
+    // --- CHAT THREADS & MESSAGES ---
+
+    fun observeChatThreads(userId: String): Flow<List<ChatThread>> = flow {
+        val path = "users/$userId/chatThreads"
+        emitAll(
+            db.collection("users").document(userId).collection("chatThreads")
+                .orderBy("updatedAt", Query.Direction.DESCENDING)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        ChatThread::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                }
+                .catch { error ->
+                    logStreamErrorIfActive(error, OperationType.LIST, path, userId)
+                    throw error
+                }
+        )
+    }
+
+    suspend fun createChatThread(userId: String, title: String): Result<String> {
+        var path = "users/$userId/chatThreads"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Refusing cross-user thread write." }
+            val cleanTitle = title.trim().replace("\n", " ").take(80).ifBlank { "New Chat" }
+            val docRef = db.collection("users").document(userId)
+                .collection("chatThreads").document()
+            path = docRef.path
+
+            val payload = mapOf(
+                "userId" to uid,
+                "title" to cleanTitle,
+                "lastMessagePreview" to "",
+                "messageCount" to 0L,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            docRef.set(payload).await()
+            Result.success(docRef.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateChatThreadActivity(
+        userId: String,
+        threadId: String,
+        preview: String,
+        incrementBy: Long = 1L
+    ): Result<Unit> {
+        val path = "users/$userId/chatThreads/$threadId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Refusing cross-user thread update." }
+            require(threadId.isNotBlank()) { "Thread ID cannot be blank" }
+            val cleanPreview = preview.trim().replace("\n", " ").take(180)
+            db.collection("users").document(userId)
+                .collection("chatThreads").document(threadId)
+                .update(
+                    mapOf(
+                        "lastMessagePreview" to cleanPreview,
+                        "messageCount" to FieldValue.increment(incrementBy),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteChatThread(userId: String, threadId: String): Result<Unit> {
+        val path = "users/$userId/chatThreads/$threadId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Refusing cross-user thread delete." }
+            val msgDocs = db.collection("users").document(userId)
+                .collection("chatMessages")
+                .whereEqualTo("threadId", threadId)
+                .get().await().documents
+
+            msgDocs.chunked(400).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { batch.delete(it.reference) }
+                batch.commit().await()
+            }
+            if (threadId.isNotBlank()) {
+                db.collection("users").document(userId)
+                    .collection("chatThreads").document(threadId)
+                    .delete().await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
 
     fun observeChatMessages(userId: String): Flow<List<ChatMessage>> = flow {
         val path = "users/$userId/chatMessages"
@@ -264,8 +373,10 @@ class StudySparkRepository(
         userId: String,
         role: String,
         text: String,
+        threadId: String = "",
         hasImage: Boolean = false,
-        imagePreviewBase64: String? = null
+        imagePreviewBase64: String? = null,
+        sources: List<SearchSource> = emptyList()
     ): Result<String> {
         var path = "users/$userId/chatMessages"
         return try {
@@ -279,11 +390,17 @@ class StudySparkRepository(
                 .collection("chatMessages").document()
             path = docRef.path
 
+            val encodedSources = sources.take(8).map { it.encode() }
             val payload = buildMap<String, Any> {
                 put("userId", uid)
+                put("threadId", threadId.take(128))
                 put("role", role)
                 put("text", trimmedText)
                 put("hasImage", hasImage)
+                put("feedback", "")
+                if (encodedSources.isNotEmpty()) {
+                    put("sources", encodedSources)
+                }
                 val safePreview = imagePreviewBase64?.takeIf { it.isNotBlank() && it.length <= 120000 }
                 if (safePreview != null) {
                     put("imagePreviewBase64", safePreview)
@@ -301,6 +418,34 @@ class StudySparkRepository(
         }
     }
 
+    suspend fun updateChatMessageFeedback(
+        userId: String,
+        messageId: String,
+        feedback: String
+    ): Result<Unit> {
+        val path = "users/$userId/chatMessages/$messageId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Refusing cross-user feedback update." }
+            require(messageId.isNotBlank()) { "Message ID cannot be blank" }
+            require(feedback in setOf("", "like", "dislike")) { "Invalid feedback value" }
+            db.collection("users").document(userId)
+                .collection("chatMessages").document(messageId)
+                .update(
+                    mapOf(
+                        "feedback" to feedback,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun clearChatHistory(userId: String): Result<Unit> {
         val path = "users/$userId/chatMessages"
         return try {
@@ -309,6 +454,13 @@ class StudySparkRepository(
             val docs = db.collection("users").document(userId)
                 .collection("chatMessages").get().await().documents
             docs.chunked(400).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { batch.delete(it.reference) }
+                batch.commit().await()
+            }
+            val threadDocs = db.collection("users").document(userId)
+                .collection("chatThreads").get().await().documents
+            threadDocs.chunked(400).forEach { chunk ->
                 val batch = db.batch()
                 chunk.forEach { batch.delete(it.reference) }
                 batch.commit().await()
@@ -560,7 +712,7 @@ class StudySparkRepository(
         }
     }
 
-    // --- GLOBAL BRANDING & ANNOUNCEMENTS (SINGLETON GET) ---
+    // --- GLOBAL SINGLETON OBSERVERS ---
 
     fun observeBranding(userId: String): Flow<AppBranding> = flow {
         val path = "appBranding/current"
@@ -626,137 +778,6 @@ class StudySparkRepository(
                     throw error
                 }
         )
-    }
-
-    // --- OWNER ADMIN OPERATIONS ---
-
-    fun observeAllUsers(adminUid: String): Flow<List<UserProfile>> = flow {
-        val path = "users"
-        emitAll(
-            db.collection("users")
-                .orderBy("createdAt", Query.Direction.DESCENDING)
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.toObjects(
-                        UserProfile::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    )
-                }
-                .catch { error ->
-                    logStreamErrorIfActive(error, OperationType.LIST, path, adminUid)
-                    throw error
-                }
-        )
-    }
-
-    suspend fun setUserBlocked(targetUserId: String, blocked: Boolean): Result<Unit> {
-        val path = "users/$targetUserId"
-        return try {
-            val adminUid = requireUserId()
-            require(targetUserId.isNotBlank()) { "Target user ID cannot be blank" }
-            require(targetUserId != adminUid) { "Admin cannot block their own account" }
-            db.collection("users").document(targetUserId)
-                .update(
-                    mapOf(
-                        "blocked" to blocked,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
-        }
-    }
-
-    suspend fun saveBranding(
-        appName: String,
-        logoBase64: String,
-        bannerBase64: String,
-        bannerTitle: String,
-        bannerSubtitle: String
-    ): Result<Unit> {
-        val path = "appBranding/current"
-        return try {
-            val adminUid = requireUserId()
-            val cleanAppName = appName.trim().ifBlank { DEFAULT_APP_NAME }.take(60)
-            require(logoBase64.length <= 250000) { "Logo image is too large. Choose a smaller image." }
-            require(bannerBase64.length <= 450000) { "Banner image is too large. Choose a smaller image." }
-
-            val payload = mapOf(
-                "appName" to cleanAppName,
-                "logoBase64" to logoBase64,
-                "bannerBase64" to bannerBase64,
-                "bannerTitle" to bannerTitle.trim().take(100),
-                "bannerSubtitle" to bannerSubtitle.trim().take(200),
-                "updatedBy" to adminUid,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            db.collection("appBranding").document("current").set(payload).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, path)
-            Result.failure(e)
-        }
-    }
-
-    suspend fun saveUsageLimits(
-        dailyChatLimit: Int,
-        dailyImageLimit: Int
-    ): Result<Unit> {
-        val path = "usageLimits/current"
-        return try {
-            val adminUid = requireUserId()
-            require(dailyChatLimit in 1..500) { "Daily question limit must be between 1 and 500." }
-            require(dailyImageLimit in 1..100) { "Daily image limit must be between 1 and 100." }
-
-            val payload = mapOf(
-                "dailyChatLimit" to dailyChatLimit.toLong(),
-                "dailyImageLimit" to dailyImageLimit.toLong(),
-                "updatedBy" to adminUid,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            db.collection("usageLimits").document("current").set(payload).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, path)
-            Result.failure(e)
-        }
-    }
-
-    suspend fun saveAnnouncement(
-        title: String,
-        message: String,
-        active: Boolean
-    ): Result<Unit> {
-        val path = "announcements/current"
-        return try {
-            val adminUid = requireUserId()
-            val cleanTitle = title.trim().ifBlank { "Announcement" }.take(100)
-            val cleanMessage = message.trim().take(600)
-            require(cleanMessage.isNotEmpty()) { "Announcement message cannot be empty" }
-
-            val payload = mapOf(
-                "title" to cleanTitle,
-                "message" to cleanMessage,
-                "active" to active,
-                "updatedBy" to adminUid,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            db.collection("announcements").document("current").set(payload).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, path)
-            Result.failure(e)
-        }
     }
 
     private fun logStreamErrorIfActive(

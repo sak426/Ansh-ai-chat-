@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Event
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -80,6 +81,7 @@ import com.example.viewmodel.WorkspaceViewModel
 @Composable
 fun WorkspaceScreen(
     viewModel: WorkspaceViewModel,
+    onOpenDrawer: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val notesState by viewModel.notesState.collectAsStateWithLifecycle()
@@ -132,12 +134,25 @@ fun WorkspaceScreen(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
+                navigationIcon = {
+                    if (onOpenDrawer != null) {
+                        IconButton(
+                            onClick = onOpenDrawer,
+                            modifier = Modifier.testTag("workspace_open_drawer_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Menu,
+                                contentDescription = "Open sidebar menu"
+                            )
+                        }
+                    }
+                },
                 title = {
                     Column {
                         Text(
-                            text = "Student Workspace",
+                            text = "Notes & Planner",
                             style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.SemiBold
                         )
                         Text(
                             text = if (selectedSegment == 0) "Notes & AI Summarizer" else "Homework, Exams & Daily Plan",

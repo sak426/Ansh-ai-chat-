@@ -8,8 +8,11 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.R
+import com.example.data.AdminControlRepository
 import com.example.data.Announcement
 import com.example.data.AppBranding
+import com.example.data.AppConfig
+import com.example.data.EffectiveStaffAccess
 import com.example.data.PreferencesRepository
 import com.example.data.StudySparkRepository
 import com.example.data.ThemeMode
@@ -37,8 +40,10 @@ import java.util.Calendar
 
 class MainViewModel(
     private val repository: StudySparkRepository,
+    private val adminRepository: AdminControlRepository,
     private val preferencesRepository: PreferencesRepository,
-    private val currentUserId: String
+    private val currentUserId: String,
+    private val isSuperOwner: Boolean
 ) : ViewModel() {
 
     private val _todayKey = MutableStateFlow(todayUsageDateKey())
@@ -109,6 +114,31 @@ class MainViewModel(
             initialValue = UsageLimits()
         )
 
+    val appConfig: StateFlow<AppConfig> = adminRepository.observeAppConfig(currentUserId)
+        .catch { error ->
+            if (error is CancellationException) throw error
+            Log.w(TAG, "Error observing appConfig", error)
+            emit(AppConfig())
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = AppConfig()
+        )
+
+    // Strictly internal permission set for gating Admin Panel entry; never exposes rank names to UI
+    val staffAccess: StateFlow<EffectiveStaffAccess> =
+        adminRepository.observeMyStaffAccess(currentUserId, isSuperOwner)
+            .catch { error ->
+                if (error is CancellationException) throw error
+                emit(EffectiveStaffAccess(isSuperOwner = isSuperOwner))
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                initialValue = EffectiveStaffAccess(isSuperOwner = isSuperOwner)
+            )
+
     init {
         viewModelScope.launch {
             val currentUser = Firebase.auth.currentUser
@@ -116,7 +146,6 @@ class MainViewModel(
                 repository.syncUserProfileOnSignIn(currentUser)
             }
         }
-        // Automatically reset daily usage counts at local midnight even if the app remains open
         viewModelScope.launch {
             while (isActive) {
                 val delayMs = millisUntilNextMidnight()
@@ -154,12 +183,19 @@ class MainViewModel(
 
         fun provideFactory(
             currentUserId: String,
+            isSuperOwner: Boolean,
             preferencesRepository: PreferencesRepository
         ): ViewModelProvider.Factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
                 val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
-                MainViewModel(StudySparkRepository(db), preferencesRepository, currentUserId)
+                MainViewModel(
+                    repository = StudySparkRepository(db),
+                    adminRepository = AdminControlRepository(db),
+                    preferencesRepository = preferencesRepository,
+                    currentUserId = currentUserId,
+                    isSuperOwner = isSuperOwner
+                )
             }
         }
     }

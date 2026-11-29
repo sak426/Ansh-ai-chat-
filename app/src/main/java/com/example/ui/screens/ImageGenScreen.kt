@@ -22,12 +22,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -79,6 +81,8 @@ fun ImageGenScreen(
     viewModel: ImageGenViewModel,
     remainingImages: Int,
     dailyImageLimit: Int,
+    isVipUnlimited: Boolean = false,
+    onOpenDrawer: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -88,19 +92,32 @@ fun ImageGenScreen(
 
     var promptText by remember { mutableStateOf("") }
     var selectedStyleIndex by remember { mutableStateOf(0) }
-    val isLimitReached = remainingImages <= 0
+    val isLimitReached = !isVipUnlimited && remainingImages <= 0
 
     Column(modifier = modifier.fillMaxSize()) {
         TopAppBar(
+            navigationIcon = {
+                if (onOpenDrawer != null) {
+                    IconButton(
+                        onClick = onOpenDrawer,
+                        modifier = Modifier.testTag("image_open_drawer_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Menu,
+                            contentDescription = "Open sidebar menu"
+                        )
+                    }
+                }
+            },
             title = {
                 Column {
                     Text(
-                        text = "AI Image Studio",
+                        text = "Image Studio",
                         style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "Create educational diagrams & project visuals",
+                        text = "Educational diagrams & project visuals",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -111,6 +128,7 @@ fun ImageGenScreen(
                     remaining = remainingImages,
                     limit = dailyImageLimit,
                     unitLabel = "left",
+                    isVipUnlimited = isVipUnlimited,
                     modifier = Modifier
                         .padding(end = 12.dp)
                         .testTag("image_daily_credits_pill")
@@ -199,10 +217,10 @@ fun ImageGenScreen(
                     }
 
                     Text(
-                        text = if (isLimitReached) {
-                            "0 of $dailyImageLimit image credits left today • Resets at midnight"
-                        } else {
-                            "$remainingImages of $dailyImageLimit image credits remaining today • Resets at midnight"
+                        text = when {
+                            isVipUnlimited -> "VIP Unlimited image generations active"
+                            isLimitReached -> "0 of $dailyImageLimit image credits left today • Resets at midnight"
+                            else -> "$remainingImages of $dailyImageLimit image credits remaining today • Resets at midnight"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = if (isLimitReached) {

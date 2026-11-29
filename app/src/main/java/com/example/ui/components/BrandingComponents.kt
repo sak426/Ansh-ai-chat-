@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AllInclusive
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Campaign
@@ -100,10 +101,10 @@ fun PromotionalBannerCard(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .height(148.dp)
+            .height(132.dp)
             .testTag("promotional_banner_card"),
-        shape = RoundedCornerShape(22.dp),
-        tonalElevation = 2.dp
+        shape = RoundedCornerShape(18.dp),
+        tonalElevation = 1.dp
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             if (customBanner != null) {
@@ -122,7 +123,6 @@ fun PromotionalBannerCard(
                 )
             }
 
-            // Editorial scrim so text stays sharp over any admin-uploaded image
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -130,7 +130,7 @@ fun PromotionalBannerCard(
                         Brush.verticalGradient(
                             colors = listOf(
                                 Color.Black.copy(alpha = 0.15f),
-                                Color.Black.copy(alpha = 0.72f)
+                                Color.Black.copy(alpha = 0.78f)
                             )
                         )
                     )
@@ -139,11 +139,11 @@ fun PromotionalBannerCard(
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .padding(16.dp)
+                    .padding(14.dp)
             ) {
                 Text(
-                    text = branding.bannerTitle.ifBlank { "Snap. Ask. Master." },
-                    style = MaterialTheme.typography.titleLarge,
+                    text = branding.bannerTitle.ifBlank { "Ask. Verify. Learn." },
+                    style = MaterialTheme.typography.titleMedium,
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -154,7 +154,7 @@ fun PromotionalBannerCard(
                     Text(
                         text = branding.bannerSubtitle,
                         style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.9f),
+                        color = Color.White.copy(alpha = 0.88f),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -178,19 +178,19 @@ fun AnnouncementBanner(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("announcement_banner"),
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.tertiaryContainer,
                 tonalElevation = 1.dp
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(34.dp)
+                            .size(32.dp)
                             .clip(CircleShape)
                             .background(MaterialTheme.colorScheme.tertiary.copy(alpha = 0.2f)),
                         contentAlignment = Alignment.Center
@@ -199,10 +199,10 @@ fun AnnouncementBanner(
                             imageVector = Icons.Rounded.Campaign,
                             contentDescription = "Announcement",
                             tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     }
-                    Spacer(modifier = Modifier.width(12.dp))
+                    Spacer(modifier = Modifier.width(10.dp))
                     Column(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -241,43 +241,72 @@ fun DailyCreditsPill(
     remaining: Int,
     limit: Int,
     unitLabel: String,
+    isVipUnlimited: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    if (isVipUnlimited) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+            modifier = modifier
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AllInclusive,
+                    contentDescription = "Unlimited access",
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = "VIP",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1
+                )
+            }
+        }
+        return
+    }
+
     val isExhausted = remaining <= 0
     val isLow = !isExhausted && remaining <= (limit / 5).coerceAtLeast(1)
 
     val containerColor = when {
         isExhausted -> MaterialTheme.colorScheme.errorContainer
         isLow -> MaterialTheme.colorScheme.tertiaryContainer
-        else -> MaterialTheme.colorScheme.secondaryContainer
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
     }
     val contentColor = when {
         isExhausted -> MaterialTheme.colorScheme.onErrorContainer
         isLow -> MaterialTheme.colorScheme.onTertiaryContainer
-        else -> MaterialTheme.colorScheme.onSecondaryContainer
+        else -> MaterialTheme.colorScheme.onSurface
     }
 
     Surface(
         shape = RoundedCornerShape(999.dp),
         color = containerColor,
-        tonalElevation = 1.dp,
         modifier = modifier
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
         ) {
             Icon(
                 imageVector = if (isExhausted) Icons.Rounded.Schedule else Icons.Rounded.Bolt,
                 contentDescription = null,
                 tint = contentColor,
-                modifier = Modifier.size(15.dp)
+                modifier = Modifier.size(14.dp)
             )
             Spacer(modifier = Modifier.width(4.dp))
             Text(
-                text = "$remaining/$limit $unitLabel",
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
+                text = if (unitLabel.isBlank()) "$remaining/$limit" else "$remaining/$limit $unitLabel",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
                 color = contentColor,
                 maxLines = 1
             )
@@ -292,9 +321,8 @@ fun DailyLimitReachedCard(
     modifier: Modifier = Modifier
 ) {
     Surface(
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.tertiaryContainer,
-        tonalElevation = 2.dp,
         modifier = modifier.fillMaxWidth()
     ) {
         Row(
@@ -305,7 +333,7 @@ fun DailyLimitReachedCard(
         ) {
             Box(
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(38.dp)
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.tertiary.copy(alpha = 0.2f)),
                 contentAlignment = Alignment.Center
@@ -314,7 +342,7 @@ fun DailyLimitReachedCard(
                     imageVector = Icons.Rounded.Bedtime,
                     contentDescription = "Daily limit reached",
                     tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(20.dp)
                 )
             }
             Spacer(modifier = Modifier.width(12.dp))

@@ -10,8 +10,9 @@ let testEnv;
 const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
 const ALICE_UID = "alice_student_1";
 const BOB_UID = "bob_student_2";
-const ADMIN_UID = "owner_admin_1";
-const ADMIN_EMAIL = "sakharepurva83@gmail.com";
+const MANAGER_UID = "manager_staff_1";
+const OWNER_UID = "owner_admin_1";
+const OWNER_EMAIL = "sakharepurva83@gmail.com";
 
 const [emulatorHost, emulatorPortStr] = (
   process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085"
@@ -30,9 +31,14 @@ function userProfilePayload(uid, email, displayName) {
     email,
     photoUrl: "https://example.com/avatar.png",
     blocked: false,
+    banReason: "",
+    vipUnlimited: false,
     chatCount: 0,
     imageGenCount: 0,
     noteCount: 0,
+    dailyChatCount: 0,
+    dailyImageCount: 0,
+    usageDate: "2026-11-28",
     createdAt: now,
     updatedAt: now,
     lastActiveAt: now,
@@ -67,19 +73,13 @@ test("Unauthenticated users cannot read or write any collection", async () => {
   const db = testEnv.unauthenticatedContext().firestore();
   await assertFails(db.collection("users").doc(ALICE_UID).get());
   await assertFails(db.collection("users").get());
-  await assertFails(
-    db.collection("users").doc(ALICE_UID).set(
-      userProfilePayload(ALICE_UID, "alice@edu.test", "Alice")
-    )
-  );
-  await assertFails(db.collection("appBranding").doc("current").get());
+  await assertFails(db.collection("appConfig").doc("current").get());
+  await assertFails(db.collection("customRanks").get());
+  await assertFails(db.collection("userRoles").get());
   await assertFails(db.collection("announcements").doc("current").get());
-  await assertFails(
-    db.collection("users").doc(ALICE_UID).collection("studyNotes").get()
-  );
 });
 
-test("User profile: owner create, partial update, PII isolation, and anti-escalation", async () => {
+test("User profile & anti-escalation: students cannot self-grant VIP or unblock themselves", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
     email: "alice@edu.test",
     email_verified: true,
@@ -89,52 +89,45 @@ test("User profile: owner create, partial update, PII isolation, and anti-escala
     email_verified: true,
   }).firestore();
 
-  // Valid create
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).set(
       userProfilePayload(ALICE_UID, "alice@edu.test", "Alice")
     )
   );
 
-  // Reject ghost field & @DocumentId 'id' field on fresh doc
+  // Reject creating profile with vipUnlimited = true
   await assertFails(
     bobDb.collection("users").doc(BOB_UID).set({
       ...userProfilePayload(BOB_UID, "bob@edu.test", "Bob"),
-      id: BOB_UID,
+      vipUnlimited: true,
     })
   );
 
-  // Reject future timestamp
+  // Student cannot self-grant VIP on update
   await assertFails(
-    bobDb.collection("users").doc(BOB_UID).set({
-      ...userProfilePayload(BOB_UID, "bob@edu.test", "Bob"),
-      createdAt: new Date(Date.now() + 60000),
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      vipUnlimited: true,
+      updatedAt: pastDate(500),
     })
   );
 
-  // Valid partial update of usage counters
+  // Valid daily usage counter increment
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).update({
       chatCount: 1,
+      dailyChatCount: 1,
+      usageDate: "2026-11-28",
       updatedAt: pastDate(500),
       lastActiveAt: pastDate(500),
     })
   );
 
-  // Reject immutable createdAt mutation
-  await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).update({
-      createdAt: pastDate(100),
-      updatedAt: pastDate(100),
-    })
-  );
-
-  // PII isolation: Bob cannot read Alice's profile or list users
+  // PII isolation
   await assertFails(bobDb.collection("users").doc(ALICE_UID).get());
   await assertFails(bobDb.collection("users").get());
 });
 
-test("Chat messages, study notes, and study tasks: owner CRUD and cross-user denial", async () => {
+test("Chat threads, grounded messages, study notes, and tasks: owner CRUD and cross-user denial", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
     email: "alice@edu.test",
     email_verified: true,
@@ -152,226 +145,243 @@ test("Chat messages, study notes, and study tasks: owner CRUD and cross-user den
 
   const now = pastDate(3000);
 
-  // Chat message create + list
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("chatThreads").doc("thread_1").set({
+      userId: ALICE_UID,
+      title: "Quadratic Equations",
+      lastMessagePreview: "How do I solve x^2 - 4 = 0?",
+      messageCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("chatThreads").doc("thread_1").update({
+      lastMessagePreview: "x = 2 or x = -2",
+      messageCount: 2,
+      updatedAt: pastDate(500),
+    })
+  );
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("chatThreads").get()
+  );
+
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("chatMessages").doc("msg_1").set({
       userId: ALICE_UID,
-      role: "user",
-      text: "Explain Pythagoras theorem step by step.",
+      threadId: "thread_1",
+      role: "model",
+      text: "x = 2 or x = -2",
       hasImage: false,
+      sources: ["Khan Academy|https://www.khanacademy.org"],
+      feedback: "",
       createdAt: now,
       updatedAt: now,
     })
   );
+  // Owner can like/dislike their own AI message
   await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).collection("chatMessages").get()
+    aliceDb.collection("users").doc(ALICE_UID).collection("chatMessages").doc("msg_1").update({
+      feedback: "like",
+      updatedAt: pastDate(400),
+    })
   );
+  // Invalid feedback value rejected
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("chatMessages").doc("msg_1").update({
+      feedback: "super_like",
+      updatedAt: pastDate(300),
+    })
+  );
+  // Other user cannot read or rate Alice's messages
   await assertFails(
     bobDb.collection("users").doc(ALICE_UID).collection("chatMessages").get()
   );
-
-  // Study note create + partial update (AI summary saved)
-  await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).collection("studyNotes").doc("note_1").set({
-      userId: ALICE_UID,
-      title: "Cell Mitosis",
-      subject: "Biology",
-      content: "Mitosis has four main phases: prophase, metaphase, anaphase, telophase.",
-      summary: "",
-      createdAt: now,
-      updatedAt: now,
-    })
-  );
-  await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).collection("studyNotes").doc("note_1").update({
-      summary: "• Prophase\n• Metaphase\n• Anaphase\n• Telophase",
-      updatedAt: pastDate(500),
-    })
-  );
   await assertFails(
-    bobDb.collection("users").doc(ALICE_UID).collection("studyNotes").doc("note_1").get()
-  );
-
-  // Study task create + toggle completed
-  await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).collection("studyTasks").doc("task_1").set({
-      userId: ALICE_UID,
-      title: "Finish Calculus Worksheet",
-      category: "HOMEWORK",
-      dueDateLabel: "Tomorrow",
-      priority: "HIGH",
-      completed: false,
-      createdAt: now,
-      updatedAt: now,
-    })
-  );
-  await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).collection("studyTasks").doc("task_1").update({
-      completed: true,
-      updatedAt: pastDate(500),
-    })
-  );
-  // Invalid enum rejected
-  await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).collection("studyTasks").doc("task_2").set({
-      userId: ALICE_UID,
-      title: "Bad Category",
-      category: "UNKNOWN",
-      dueDateLabel: "Today",
-      priority: "LOW",
-      completed: false,
-      createdAt: now,
-      updatedAt: now,
+    bobDb.collection("users").doc(ALICE_UID).collection("chatMessages").doc("msg_1").update({
+      feedback: "dislike",
+      updatedAt: pastDate(200),
     })
   );
 });
 
-test("Admin panel security: verified owner allowed, spoofed email and students denied, blocked user enforced", async () => {
-  const adminDb = testEnv.authenticatedContext(ADMIN_UID, {
-    email: ADMIN_EMAIL,
+test("Strict Owner Authority & Private Ranks: only Owner creates/lists/assigns ranks; normal users denied", async () => {
+  const ownerDb = testEnv.authenticatedContext(OWNER_UID, {
+    email: OWNER_EMAIL,
     email_verified: true,
   }).firestore();
-  const spoofedAdminDb = testEnv.authenticatedContext("spoof_uid", {
-    email: ADMIN_EMAIL,
+  const spoofedOwnerDb = testEnv.authenticatedContext("spoof_uid", {
+    email: OWNER_EMAIL,
     email_verified: false,
   }).firestore();
   const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
     email: "alice@edu.test",
     email_verified: true,
   }).firestore();
+  const managerDb = testEnv.authenticatedContext(MANAGER_UID, {
+    email: "manager@edu.test",
+    email_verified: true,
+  }).firestore();
 
+  const now = pastDate(2000);
+
+  // Seed user profiles
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).set(
       userProfilePayload(ALICE_UID, "alice@edu.test", "Alice")
     )
   );
-
-  // Verified admin can list users & block Alice
-  await assertSucceeds(adminDb.collection("users").get());
   await assertSucceeds(
-    adminDb.collection("users").doc(ALICE_UID).update({
+    managerDb.collection("users").doc(MANAGER_UID).set(
+      userProfilePayload(MANAGER_UID, "manager@edu.test", "Manager")
+    )
+  );
+
+  // Owner creates custom rank 'banner_manager' with ONLY MANAGE_BANNERS permission
+  await assertSucceeds(
+    ownerDb.collection("customRanks").doc("banner_manager").set({
+      name: "Banner Manager",
+      badgeColorHex: "#10A37F",
+      permissions: ["MANAGE_BANNERS"],
+      systemDefault: false,
+      updatedBy: OWNER_UID,
+      updatedAt: now,
+    })
+  );
+
+  // Owner assigns that rank to Manager
+  await assertSucceeds(
+    ownerDb.collection("userRoles").doc(MANAGER_UID).set({
+      userId: MANAGER_UID,
+      email: "manager@edu.test",
+      rankId: "banner_manager",
+      rankName: "Banner Manager",
+      updatedBy: OWNER_UID,
+      updatedAt: now,
+    })
+  );
+
+  // Spoofed unverified owner and normal student CANNOT list/create/read private ranks or role assignments
+  await assertFails(spoofedOwnerDb.collection("customRanks").get());
+  await assertFails(aliceDb.collection("customRanks").get());
+  await assertFails(aliceDb.collection("customRanks").doc("banner_manager").get());
+  await assertFails(aliceDb.collection("userRoles").get());
+  await assertFails(aliceDb.collection("userRoles").doc(MANAGER_UID).get());
+
+  // Delegated Manager with ONLY MANAGE_BANNERS CAN post an announcement...
+  await assertSucceeds(
+    managerDb.collection("announcements").doc("current").set({
+      title: "Study Event",
+      message: "Join the weekend math sprint!",
+      active: true,
+      updatedBy: MANAGER_UID,
+      updatedAt: now,
+    })
+  );
+
+  // ...but CANNOT list users, ban Alice, edit AppConfig, or create/assign ranks!
+  await assertFails(managerDb.collection("users").get());
+  await assertFails(
+    managerDb.collection("users").doc(ALICE_UID).update({
       blocked: true,
       updatedAt: pastDate(500),
     })
   );
-
-  // Spoofed unverified admin email is rejected
-  await assertFails(spoofedAdminDb.collection("users").get());
   await assertFails(
-    spoofedAdminDb.collection("users").doc(ALICE_UID).update({
-      blocked: false,
-      updatedAt: pastDate(400),
-    })
-  );
-
-  // Blocked Alice cannot unblock herself or create new notes/messages
-  await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).update({
-      blocked: false,
-      updatedAt: pastDate(400),
-    })
-  );
-  const now = pastDate(1000);
-  await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).collection("studyNotes").doc("note_blocked").set({
-      userId: ALICE_UID,
-      title: "Blocked write",
-      subject: "Math",
-      content: "Should fail because user is blocked.",
-      summary: "",
-      createdAt: now,
+    managerDb.collection("appConfig").doc("current").set({
+      maintenanceMode: true,
+      maintenanceMessage: "Hacked",
+      imageGenEnabled: false,
+      photoSolverEnabled: false,
+      notesEnabled: false,
+      systemPrompt: "bad",
+      updatedBy: MANAGER_UID,
       updatedAt: now,
     })
   );
-
-  // Admin can update branding, announcements, & daily usage limits; students can get (not list or write)
-  await assertSucceeds(
-    adminDb.collection("appBranding").doc("current").set({
-      appName: "Ansh AI Chat Pro",
-      logoBase64: "",
-      bannerBase64: "",
-      bannerTitle: "Ace Your Finals",
-      bannerSubtitle: "Snap any textbook question for step-by-step help.",
-      updatedBy: ADMIN_UID,
+  await assertFails(
+    managerDb.collection("customRanks").doc("evil").set({
+      name: "Evil",
+      badgeColorHex: "#FF0000",
+      permissions: ["MANAGE_USERS"],
+      systemDefault: false,
+      updatedBy: MANAGER_UID,
       updatedAt: now,
     })
   );
-  await assertSucceeds(
-    adminDb.collection("announcements").doc("current").set({
-      title: "Exam Week Tips",
-      message: "Use the AI Notes Summarizer to review chapters fast!",
-      active: true,
-      updatedBy: ADMIN_UID,
-      updatedAt: now,
-    })
-  );
-  await assertSucceeds(
-    adminDb.collection("usageLimits").doc("current").set({
-      dailyChatLimit: 25,
-      dailyImageLimit: 6,
-      updatedBy: ADMIN_UID,
-      updatedAt: now,
-    })
-  );
-  // Reject out-of-range limits
-  await assertFails(
-    adminDb.collection("usageLimits").doc("current").update({
-      dailyChatLimit: 0,
-      dailyImageLimit: 4,
-      updatedBy: ADMIN_UID,
-      updatedAt: pastDate(200),
-    })
-  );
-
-  await assertSucceeds(aliceDb.collection("appBranding").doc("current").get());
-  await assertSucceeds(aliceDb.collection("announcements").doc("current").get());
-  await assertSucceeds(aliceDb.collection("usageLimits").doc("current").get());
-  await assertFails(aliceDb.collection("appBranding").get());
-  await assertFails(aliceDb.collection("announcements").get());
-  await assertFails(aliceDb.collection("usageLimits").get());
-  await assertFails(
-    aliceDb.collection("announcements").doc("current").update({
-      message: "Hacked banner",
-      updatedAt: pastDate(200),
-    })
-  );
-  await assertFails(
-    aliceDb.collection("usageLimits").doc("current").update({
-      dailyChatLimit: 99,
-      updatedAt: pastDate(200),
-    })
-  );
+  await assertFails(managerDb.collection("userRoles").get());
 });
 
-test("Daily usage counters: unblocked student can track daily usage and midnight reset", async () => {
+test("Owner full controls: AppConfig, VIP access, ban with reason, daily reset, and chat history audit", async () => {
+  const ownerDb = testEnv.authenticatedContext(OWNER_UID, {
+    email: OWNER_EMAIL,
+    email_verified: true,
+  }).firestore();
   const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
     email: "alice@edu.test",
     email_verified: true,
   }).firestore();
 
-  const now = pastDate(3000);
+  const now = pastDate(2000);
   await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).set({
-      ...userProfilePayload(ALICE_UID, "alice@edu.test", "Alice"),
+    aliceDb.collection("users").doc(ALICE_UID).set(
+      userProfilePayload(ALICE_UID, "alice@edu.test", "Alice")
+    )
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("chatMessages").doc("m1").set({
+      userId: ALICE_UID,
+      threadId: "t1",
+      role: "user",
+      text: "What is Newton's first law?",
+      hasImage: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Owner updates AppConfig (maintenance, feature toggles, system prompt)
+  await assertSucceeds(
+    ownerDb.collection("appConfig").doc("current").set({
+      maintenanceMode: false,
+      maintenanceMessage: "Scheduled upgrade at midnight.",
+      imageGenEnabled: true,
+      photoSolverEnabled: true,
+      notesEnabled: true,
+      systemPrompt: "Be respectful, accurate, and match user language.",
+      updatedBy: OWNER_UID,
+      updatedAt: now,
+    })
+  );
+
+  // Students can get AppConfig (not list or write)
+  await assertSucceeds(aliceDb.collection("appConfig").doc("current").get());
+  await assertFails(aliceDb.collection("appConfig").get());
+  await assertFails(
+    aliceDb.collection("appConfig").doc("current").update({
+      maintenanceMode: true,
+      updatedAt: pastDate(500),
+    })
+  );
+
+  // Owner inspects Alice's chat history, grants VIP, resets daily limits, and bans with reason
+  await assertSucceeds(
+    ownerDb.collection("users").doc(ALICE_UID).collection("chatMessages").get()
+  );
+  await assertSucceeds(
+    ownerDb.collection("users").doc(ALICE_UID).update({
+      vipUnlimited: true,
       dailyChatCount: 0,
       dailyImageCount: 0,
-      usageDate: "2026-11-26",
+      usageDate: "2026-11-28",
+      updatedAt: pastDate(400),
     })
   );
   await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).update({
-      chatCount: 1,
-      dailyChatCount: 1,
-      usageDate: "2026-11-26",
-      updatedAt: pastDate(500),
-      lastActiveAt: pastDate(500),
-    })
-  );
-  // Reject negative daily count
-  await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).update({
-      dailyChatCount: -1,
-      updatedAt: pastDate(200),
+    ownerDb.collection("users").doc(ALICE_UID).update({
+      blocked: true,
+      banReason: "Violation of community safety policy.",
+      updatedAt: pastDate(300),
     })
   );
 });

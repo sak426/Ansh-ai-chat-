@@ -12,4 +12,7 @@
     <string name="account_blocked_title">Account Access Suspended</string>
     <string name="account_blocked_body">Your access to Ansh AI Chat has been temporarily restricted by the administrator. Contact support if you believe this is a mistake.</string>
     <string name="sign_out">Sign Out</string>
+    <string name="copied_to_clipboard">Copied to clipboard</string>
+    <string name="mic_permission_denied">Microphone permission is needed for voice input. You can enable it in app settings anytime.</string>
+    <string name="voice_chat_label">Voice Chat</string>
 </resources>

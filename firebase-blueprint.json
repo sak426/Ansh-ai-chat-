@@ -2,25 +2,40 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Registered student or owner profile with usage stats and admin block flag.",
+      "description": "Registered student or owner profile with usage stats, VIP unlimited flag, and admin block status.",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "description": "Firebase Auth UID matching document ID." },
         "displayName": { "type": "string", "description": "User display name from Google profile." },
         "email": { "type": "string", "description": "User email address." },
         "photoUrl": { "type": "string", "description": "Optional Google profile avatar URL." },
-        "blocked": { "type": "boolean", "description": "Whether the user is blocked by the admin." },
+        "blocked": { "type": "boolean", "description": "Whether the user is banned/blocked by the owner or staff." },
+        "banReason": { "type": "string", "description": "Optional ban reason shown on the blocked screen." },
+        "vipUnlimited": { "type": "boolean", "description": "Whether the user has unlimited daily AI questions and images." },
         "chatCount": { "type": "integer", "description": "Total AI study questions asked." },
         "imageGenCount": { "type": "integer", "description": "Total AI educational images generated." },
         "noteCount": { "type": "integer", "description": "Total study notes created." },
         "dailyChatCount": { "type": "integer", "description": "AI study questions asked on usageDate." },
         "dailyImageCount": { "type": "integer", "description": "AI images generated on usageDate." },
         "usageDate": { "type": "string", "description": "Local calendar day YYYY-MM-DD for automatic midnight reset." },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp of first sign-in (FieldValue.serverTimestamp())." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of last update (FieldValue.serverTimestamp())." },
-        "lastActiveAt": { "type": "string", "format": "date-time", "description": "Server timestamp of last activity (FieldValue.serverTimestamp())." }
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp of first sign-in." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of last update." },
+        "lastActiveAt": { "type": "string", "format": "date-time", "description": "Server timestamp of last activity." }
       },
       "required": ["userId", "displayName", "email", "blocked", "chatCount", "imageGenCount", "noteCount", "createdAt", "updatedAt", "lastActiveAt"]
+    },
+    "ChatThread": {
+      "title": "ChatThread",
+      "description": "Conversation thread displayed in the ChatGPT-style history sidebar.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "title": { "type": "string", "description": "Short conversation title." },
+        "lastMessagePreview": { "type": "string", "description": "Latest message preview snippet." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
+      },
+      "required": ["userId", "title", "lastMessagePreview", "createdAt", "updatedAt"]
     },
     "ChatMessage": {
       "title": "ChatMessage",
@@ -28,12 +43,14 @@
       "type": "object",
       "properties": {
         "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "threadId": { "type": "string", "description": "Optional conversation thread ID." },
         "role": { "type": "string", "enum": ["user", "model"], "description": "Speaker role." },
         "text": { "type": "string", "description": "Message text content." },
         "hasImage": { "type": "boolean", "description": "Whether the student attached a textbook/homework photo." },
         "imagePreviewBase64": { "type": "string", "description": "Optional compressed thumbnail preview encoded in Base64." },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+        "sources": { "type": "array", "items": { "type": "string" }, "description": "Optional Google Search grounding citations encoded as title|url." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
       },
       "required": ["userId", "role", "text", "hasImage", "createdAt", "updatedAt"]
     },
@@ -44,11 +61,11 @@
       "properties": {
         "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
         "title": { "type": "string", "description": "Title of the study note." },
-        "subject": { "type": "string", "description": "Subject tag such as Biology, Math, or History." },
+        "subject": { "type": "string", "description": "Subject tag." },
         "content": { "type": "string", "description": "Full study note text." },
         "summary": { "type": "string", "description": "AI-generated bullet-point summary." },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
       },
       "required": ["userId", "title", "subject", "content", "summary", "createdAt", "updatedAt"]
     },
@@ -63,14 +80,14 @@
         "dueDateLabel": { "type": "string", "description": "Human-readable due date label." },
         "priority": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH"], "description": "Priority level." },
         "completed": { "type": "boolean", "description": "Completion state." },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
       },
       "required": ["userId", "title", "category", "dueDateLabel", "priority", "completed", "createdAt", "updatedAt"]
     },
     "AppBranding": {
       "title": "AppBranding",
-      "description": "Owner-managed app logo and promotional home banner displayed across students.",
+      "description": "Owner-managed app logo and promotional banner.",
       "type": "object",
       "properties": {
         "appName": { "type": "string", "description": "Branded app display name." },
@@ -79,20 +96,20 @@
         "bannerTitle": { "type": "string", "description": "Promotional banner headline." },
         "bannerSubtitle": { "type": "string", "description": "Promotional banner subtitle." },
         "updatedBy": { "type": "string", "description": "Admin UID who updated branding." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
       },
       "required": ["appName", "logoBase64", "bannerBase64", "bannerTitle", "bannerSubtitle", "updatedBy", "updatedAt"]
     },
     "Announcement": {
       "title": "Announcement",
-      "description": "Global announcement banner posted by the owner admin for all students.",
+      "description": "Global announcement banner visible to all users.",
       "type": "object",
       "properties": {
         "title": { "type": "string", "description": "Announcement headline." },
         "message": { "type": "string", "description": "Announcement body text." },
-        "active": { "type": "boolean", "description": "Whether the banner is currently visible to students." },
+        "active": { "type": "boolean", "description": "Whether the banner is currently visible." },
         "updatedBy": { "type": "string", "description": "Admin UID who posted the announcement." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
       },
       "required": ["title", "message", "active", "updatedBy", "updatedAt"]
     },
@@ -104,29 +121,67 @@
         "dailyChatLimit": { "type": "integer", "description": "Maximum AI study questions per student per day." },
         "dailyImageLimit": { "type": "integer", "description": "Maximum AI images generated per student per day." },
         "updatedBy": { "type": "string", "description": "Admin UID who updated daily limits." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
       },
       "required": ["dailyChatLimit", "dailyImageLimit", "updatedBy", "updatedAt"]
     },
-    "AdminRecord": {
-      "title": "AdminRecord",
-      "description": "Optional admin registry entry for elevated privileges.",
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Live application feature toggles, maintenance mode, and AI system prompt.",
       "type": "object",
       "properties": {
-        "email": { "type": "string", "description": "Admin email address." },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+        "maintenanceMode": { "type": "boolean", "description": "When true, non-owner users see the maintenance screen." },
+        "maintenanceMessage": { "type": "string", "description": "Custom maintenance notice shown to users." },
+        "imageGenEnabled": { "type": "boolean", "description": "Whether AI Image Studio is enabled." },
+        "photoSolverEnabled": { "type": "boolean", "description": "Whether Camera/Gallery Photo Solver is enabled in Chat." },
+        "notesEnabled": { "type": "boolean", "description": "Whether Notes & Study Planner workspace is enabled." },
+        "systemPrompt": { "type": "string", "description": "Live editable system prompt for Ansh AI Chat." },
+        "updatedBy": { "type": "string", "description": "Admin UID who updated app config." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
       },
-      "required": ["email", "createdAt"]
+      "required": ["maintenanceMode", "maintenanceMessage", "imageGenEnabled", "photoSolverEnabled", "notesEnabled", "systemPrompt", "updatedBy", "updatedAt"]
+    },
+    "CustomRank": {
+      "title": "CustomRank",
+      "description": "Private Owner-managed rank/role definition with badge color and permissions.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Rank display name (e.g., Owner, Admin, Developer, Manager, User, or custom)." },
+        "badgeColorHex": { "type": "string", "description": "Hex color string for private Owner panel badge." },
+        "permissions": { "type": "array", "items": { "type": "string" }, "description": "Granted admin permissions (VIEW_ANALYTICS, MANAGE_USERS, MANAGE_BANNERS, MANAGE_APP_CONFIG)." },
+        "systemDefault": { "type": "boolean", "description": "Whether this rank is one of the built-in default roles." },
+        "updatedBy": { "type": "string", "description": "Owner UID who created/updated the rank." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
+      },
+      "required": ["name", "badgeColorHex", "permissions", "systemDefault", "updatedBy", "updatedAt"]
+    },
+    "UserRoleAssignment": {
+      "title": "UserRoleAssignment",
+      "description": "Private mapping from user UID to an assigned rank/role. Strictly hidden from normal UI.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Target Firebase Auth UID." },
+        "email": { "type": "string", "description": "Target user email for Owner lookup." },
+        "rankId": { "type": "string", "description": "ID of the assigned CustomRank document." },
+        "rankName": { "type": "string", "description": "Display name snapshot of the assigned rank." },
+        "updatedBy": { "type": "string", "description": "Owner UID who assigned the role." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
+      },
+      "required": ["userId", "email", "rankId", "rankName", "updatedBy", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Per-user student profile, usage metrics, and admin block status."
+      "description": "Per-user student profile, usage metrics, VIP flag, and block status."
+    },
+    "/users/{userId}/chatThreads/{threadId}": {
+      "schema": { "$ref": "#/entities/ChatThread" },
+      "description": "Per-user chat conversation threads for sidebar history."
     },
     "/users/{userId}/chatMessages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
-      "description": "Per-user AI study assistant chat history."
+      "description": "Per-user AI study assistant chat messages."
     },
     "/users/{userId}/studyNotes/{noteId}": {
       "schema": { "$ref": "#/entities/StudyNote" },
@@ -134,7 +189,7 @@
     },
     "/users/{userId}/studyTasks/{taskId}": {
       "schema": { "$ref": "#/entities/StudyTask" },
-      "description": "Per-user study planner tasks for homework, exams, and daily goals."
+      "description": "Per-user study planner tasks."
     },
     "/appBranding/{brandingId}": {
       "schema": { "$ref": "#/entities/AppBranding" },
@@ -142,15 +197,23 @@
     },
     "/announcements/{announcementId}": {
       "schema": { "$ref": "#/entities/Announcement" },
-      "description": "Singleton active student announcement banner (document ID: current)."
+      "description": "Singleton active announcement banner (document ID: current)."
     },
     "/usageLimits/{limitId}": {
       "schema": { "$ref": "#/entities/UsageLimits" },
-      "description": "Singleton admin-configurable daily AI usage limits (document ID: current)."
+      "description": "Singleton daily usage limits (document ID: current)."
     },
-    "/admins/{adminUid}": {
-      "schema": { "$ref": "#/entities/AdminRecord" },
-      "description": "Trusted admin allowlist documents."
+    "/appConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AppConfig" },
+      "description": "Singleton live app controls, maintenance mode, feature toggles, and AI system prompt (document ID: current)."
+    },
+    "/customRanks/{rankId}": {
+      "schema": { "$ref": "#/entities/CustomRank" },
+      "description": "Private Owner-managed custom roles and ranks."
+    },
+    "/userRoles/{targetUid}": {
+      "schema": { "$ref": "#/entities/UserRoleAssignment" },
+      "description": "Private Owner-managed user role/rank assignments."
     }
   }
 }

@@ -29,10 +29,20 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
-    function isAdmin() {
-      return isSignedIn() && (
-        (request.auth.token.email == 'sakharepurva83@gmail.com' && request.auth.token.email_verified == true) ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+    // Supreme Owner Authority (strictly verified email only)
+    function isSuperOwner() {
+      return isSignedIn() &&
+        request.auth.token.email == 'sakharepurva83@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    // Delegated RBAC permission check driven by Owner-managed /userRoles and /customRanks
+    function hasPermission(perm) {
+      return isSuperOwner() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/userRoles/$(request.auth.uid)) &&
+        exists(/databases/$(database)/documents/customRanks/$(get(/databases/$(database)/documents/userRoles/$(request.auth.uid)).data.rankId)) &&
+        perm in get(/databases/$(database)/documents/customRanks/$(get(/databases/$(database)/documents/userRoles/$(request.auth.uid)).data.rankId)).data.permissions
       );
     }
 
@@ -49,6 +59,8 @@ service cloud.firestore {
         data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
         (!('photoUrl' in data) || data.photoUrl == null || (data.photoUrl is string && data.photoUrl.size() <= 1000)) &&
         data.blocked is bool &&
+        (!('banReason' in data) || (data.banReason is string && data.banReason.size() <= 300)) &&
+        (!('vipUnlimited' in data) || data.vipUnlimited is bool) &&
         data.chatCount is int && data.chatCount >= 0 && data.chatCount <= 1000000 &&
         data.imageGenCount is int && data.imageGenCount >= 0 && data.imageGenCount <= 1000000 &&
         data.noteCount is int && data.noteCount >= 0 && data.noteCount <= 1000000 &&
@@ -60,12 +72,24 @@ service cloud.firestore {
         data.lastActiveAt is timestamp && data.lastActiveAt <= request.time;
     }
 
+    function isValidChatThread(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.lastMessagePreview is string && data.lastMessagePreview.size() <= 200 &&
+        (!('messageCount' in data) || (data.messageCount is int && data.messageCount >= 0 && data.messageCount <= 100000)) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
     function isValidChatMessage(data, userId) {
       return data.userId is string && data.userId == userId &&
+        (!('threadId' in data) || (data.threadId is string && data.threadId.size() <= 128)) &&
         data.role in ['user', 'model'] &&
         data.text is string && data.text.size() >= 1 && data.text.size() <= 20000 &&
         data.hasImage is bool &&
         (!('imagePreviewBase64' in data) || data.imagePreviewBase64 == null || (data.imagePreviewBase64 is string && data.imagePreviewBase64.size() <= 120000)) &&
+        (!('sources' in data) || (data.sources is list && data.sources.size() <= 8)) &&
+        (!('feedback' in data) || data.feedback in ['', 'like', 'dislike']) &&
         data.createdAt is timestamp && data.createdAt <= request.time &&
         data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -116,27 +140,59 @@ service cloud.firestore {
         data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
-    function isValidAdminRecord(data) {
-      return data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
-        data.createdAt is timestamp && data.createdAt <= request.time;
+    function isValidAppConfig(data) {
+      return data.maintenanceMode is bool &&
+        data.maintenanceMessage is string && data.maintenanceMessage.size() <= 500 &&
+        data.imageGenEnabled is bool &&
+        data.photoSolverEnabled is bool &&
+        data.notesEnabled is bool &&
+        data.systemPrompt is string && data.systemPrompt.size() <= 8000 &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
-    // --- USERS COLLECTION (PII ISOLATED TO OWNER OR ADMIN) ---
+    function isValidCustomRank(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 40 &&
+        data.badgeColorHex is string && data.badgeColorHex.matches('^#[0-9A-Fa-f]{6}$') &&
+        data.permissions is list && data.permissions.size() <= 10 &&
+        data.permissions.hasOnly(['VIEW_ANALYTICS', 'MANAGE_USERS', 'MANAGE_BANNERS', 'MANAGE_APP_CONFIG']) &&
+        data.systemDefault is bool &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidUserRoleAssignment(data, targetUid) {
+      return data.userId is string && data.userId == targetUid &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.rankId is string && data.rankId.size() >= 1 && data.rankId.size() <= 64 &&
+        data.rankName is string && data.rankName.size() >= 1 && data.rankName.size() <= 40 &&
+        (!('badgeColorHex' in data) || (data.badgeColorHex is string && data.badgeColorHex.matches('^#[0-9A-Fa-f]{6}$'))) &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    // --- USERS COLLECTION (PII ISOLATED TO SELF OR PERMITTED STAFF/OWNER) ---
     match /users/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isSignedIn() && isValidId(userId) && (
+        request.auth.uid == userId ||
+        hasPermission('VIEW_ANALYTICS') ||
+        hasPermission('MANAGE_USERS')
+      );
+      allow list: if hasPermission('VIEW_ANALYTICS') || hasPermission('MANAGE_USERS');
 
       allow create: if isOwner(userId) &&
         isValidId(userId) &&
         incoming().userId == request.auth.uid &&
         incoming().blocked == false &&
+        (!('banReason' in incoming()) || incoming().banReason == '') &&
+        (!('vipUnlimited' in incoming()) || incoming().vipUnlimited == false) &&
         incoming().chatCount == 0 &&
         incoming().imageGenCount == 0 &&
         incoming().noteCount == 0 &&
         (!('dailyChatCount' in incoming()) || incoming().dailyChatCount == 0) &&
         (!('dailyImageCount' in incoming()) || incoming().dailyImageCount == 0) &&
         incoming().keys().hasAll(['userId', 'displayName', 'email', 'blocked', 'chatCount', 'imageGenCount', 'noteCount', 'createdAt', 'updatedAt', 'lastActiveAt']) &&
-        incoming().keys().hasOnly(['userId', 'displayName', 'email', 'photoUrl', 'blocked', 'chatCount', 'imageGenCount', 'noteCount', 'dailyChatCount', 'dailyImageCount', 'usageDate', 'createdAt', 'updatedAt', 'lastActiveAt']) &&
+        incoming().keys().hasOnly(['userId', 'displayName', 'email', 'photoUrl', 'blocked', 'banReason', 'vipUnlimited', 'chatCount', 'imageGenCount', 'noteCount', 'dailyChatCount', 'dailyImageCount', 'usageDate', 'createdAt', 'updatedAt', 'lastActiveAt']) &&
         isValidUserProfile(incoming());
 
       allow update: if isSignedIn() &&
@@ -144,27 +200,55 @@ service cloud.firestore {
         isValidUserProfile(incoming()) &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt && (
-          // Action 1: Owner updates own profile metadata or usage counters while unblocked
+          // Action 1: User updates own profile metadata or usage counters while unblocked (cannot self-grant VIP or unblock)
           (request.auth.uid == userId &&
             existing().blocked == false &&
             incoming().blocked == false &&
+            (!('vipUnlimited' in incoming()) || incoming().vipUnlimited == (('vipUnlimited' in existing()) ? existing().vipUnlimited : false)) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'chatCount', 'imageGenCount', 'noteCount', 'dailyChatCount', 'dailyImageCount', 'usageDate', 'updatedAt', 'lastActiveAt'])) ||
-          // Action 2: Admin toggles blocked state for moderation
-          (isAdmin() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['blocked', 'updatedAt']))
+          // Action 2: Owner or MANAGE_USERS staff moderates user (ban/unban, banReason, VIP unlimited, daily limit reset)
+          (hasPermission('MANAGE_USERS') &&
+            existing().email != 'sakharepurva83@gmail.com' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['blocked', 'banReason', 'vipUnlimited', 'dailyChatCount', 'dailyImageCount', 'usageDate', 'updatedAt'])) ||
+          // Action 3: Super Owner can also update their own VIP/daily reset if desired
+          (isSuperOwner() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['blocked', 'banReason', 'vipUnlimited', 'dailyChatCount', 'dailyImageCount', 'usageDate', 'updatedAt']))
         );
 
-      allow delete: if isAdmin() && isValidId(userId);
+      allow delete: if isSuperOwner() && isValidId(userId);
+
+      // --- CHAT THREADS SUBCOLLECTION ---
+      match /chatThreads/{threadId} {
+        allow get: if isValidId(threadId) && (isOwner(userId) || hasPermission('MANAGE_USERS'));
+        allow list: if isOwner(userId) || hasPermission('MANAGE_USERS');
+
+        allow create: if isOwner(userId) &&
+          isValidId(threadId) &&
+          incoming().keys().hasAll(['userId', 'title', 'lastMessagePreview', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'title', 'lastMessagePreview', 'messageCount', 'createdAt', 'updatedAt']) &&
+          isValidChatThread(incoming(), userId) &&
+          isNotBlocked(userId);
+
+        allow update: if isOwner(userId) &&
+          isValidId(threadId) &&
+          isValidChatThread(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          isNotBlocked(userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'lastMessagePreview', 'messageCount', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(threadId);
+      }
 
       // --- CHAT HISTORY SUBCOLLECTION ---
       match /chatMessages/{messageId} {
-        allow get: if isOwner(userId) && isValidId(messageId);
-        allow list: if isOwner(userId);
+        allow get: if isValidId(messageId) && (isOwner(userId) || hasPermission('MANAGE_USERS'));
+        allow list: if isOwner(userId) || hasPermission('MANAGE_USERS');
 
         allow create: if isOwner(userId) &&
           isValidId(messageId) &&
           incoming().keys().hasAll(['userId', 'role', 'text', 'hasImage', 'createdAt', 'updatedAt']) &&
-          incoming().keys().hasOnly(['userId', 'role', 'text', 'hasImage', 'imagePreviewBase64', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'threadId', 'role', 'text', 'hasImage', 'imagePreviewBase64', 'sources', 'feedback', 'createdAt', 'updatedAt']) &&
           isValidChatMessage(incoming(), userId) &&
           isNotBlocked(userId);
 
@@ -174,7 +258,7 @@ service cloud.firestore {
           incoming().userId == existing().userId &&
           incoming().createdAt == existing().createdAt &&
           isNotBlocked(userId) &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['text', 'updatedAt']);
+          incoming().diff(existing()).affectedKeys().hasOnly(['text', 'sources', 'feedback', 'updatedAt']);
 
         allow delete: if isOwner(userId) && isValidId(messageId);
       }
@@ -196,9 +280,8 @@ service cloud.firestore {
           isValidStudyNote(incoming(), userId) &&
           incoming().userId == existing().userId &&
           incoming().createdAt == existing().createdAt &&
-          isNotBlocked(userId) && (
-            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'subject', 'content', 'summary', 'updatedAt'])
-          );
+          isNotBlocked(userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'subject', 'content', 'summary', 'updatedAt']);
 
         allow delete: if isOwner(userId) && isValidId(noteId);
       }
@@ -221,9 +304,7 @@ service cloud.firestore {
           incoming().userId == existing().userId &&
           incoming().createdAt == existing().createdAt &&
           isNotBlocked(userId) && (
-            // Action 1: Toggle completion status
             incoming().diff(existing()).affectedKeys().hasOnly(['completed', 'updatedAt']) ||
-            // Action 2: Edit task details
             incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'dueDateLabel', 'priority', 'completed', 'updatedAt'])
           );
 
@@ -231,78 +312,124 @@ service cloud.firestore {
       }
     }
 
-    // --- GLOBAL APP BRANDING (ADMIN WRITABLE, SIGNED-IN GET ONLY) ---
+    // --- GLOBAL APP BRANDING (MANAGE_BANNERS WRITABLE, SIGNED-IN GET ONLY) ---
     match /appBranding/{brandingId} {
       allow get: if isSignedIn() && isValidId(brandingId);
       allow list: if false;
 
-      allow create: if isAdmin() &&
+      allow create: if hasPermission('MANAGE_BANNERS') &&
         isValidId(brandingId) &&
         incoming().keys().hasAll(['appName', 'logoBase64', 'bannerBase64', 'bannerTitle', 'bannerSubtitle', 'updatedBy', 'updatedAt']) &&
         incoming().keys().hasOnly(['appName', 'logoBase64', 'bannerBase64', 'bannerTitle', 'bannerSubtitle', 'updatedBy', 'updatedAt']) &&
         isValidAppBranding(incoming());
 
-      allow update: if isAdmin() &&
+      allow update: if hasPermission('MANAGE_BANNERS') &&
         isValidId(brandingId) &&
         isValidAppBranding(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['appName', 'logoBase64', 'bannerBase64', 'bannerTitle', 'bannerSubtitle', 'updatedBy', 'updatedAt']);
 
-      allow delete: if isAdmin() && isValidId(brandingId);
+      allow delete: if hasPermission('MANAGE_BANNERS') && isValidId(brandingId);
     }
 
-    // --- GLOBAL ANNOUNCEMENT BANNER (ADMIN WRITABLE, SIGNED-IN GET ONLY) ---
+    // --- GLOBAL ANNOUNCEMENT BANNER (MANAGE_BANNERS WRITABLE, SIGNED-IN GET ONLY) ---
     match /announcements/{announcementId} {
       allow get: if isSignedIn() && isValidId(announcementId);
       allow list: if false;
 
-      allow create: if isAdmin() &&
+      allow create: if hasPermission('MANAGE_BANNERS') &&
         isValidId(announcementId) &&
         incoming().keys().hasAll(['title', 'message', 'active', 'updatedBy', 'updatedAt']) &&
         incoming().keys().hasOnly(['title', 'message', 'active', 'updatedBy', 'updatedAt']) &&
         isValidAnnouncement(incoming());
 
-      allow update: if isAdmin() &&
+      allow update: if hasPermission('MANAGE_BANNERS') &&
         isValidId(announcementId) &&
         isValidAnnouncement(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'message', 'active', 'updatedBy', 'updatedAt']);
 
-      allow delete: if isAdmin() && isValidId(announcementId);
+      allow delete: if hasPermission('MANAGE_BANNERS') && isValidId(announcementId);
     }
 
-    // --- GLOBAL DAILY USAGE LIMITS (ADMIN WRITABLE, SIGNED-IN GET ONLY) ---
+    // --- GLOBAL DAILY USAGE LIMITS (MANAGE_APP_CONFIG WRITABLE, SIGNED-IN GET ONLY) ---
     match /usageLimits/{limitId} {
       allow get: if isSignedIn() && isValidId(limitId);
       allow list: if false;
 
-      allow create: if isAdmin() &&
+      allow create: if hasPermission('MANAGE_APP_CONFIG') &&
         isValidId(limitId) &&
         incoming().keys().hasAll(['dailyChatLimit', 'dailyImageLimit', 'updatedBy', 'updatedAt']) &&
         incoming().keys().hasOnly(['dailyChatLimit', 'dailyImageLimit', 'updatedBy', 'updatedAt']) &&
         isValidUsageLimits(incoming());
 
-      allow update: if isAdmin() &&
+      allow update: if hasPermission('MANAGE_APP_CONFIG') &&
         isValidId(limitId) &&
         isValidUsageLimits(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['dailyChatLimit', 'dailyImageLimit', 'updatedBy', 'updatedAt']);
 
-      allow delete: if isAdmin() && isValidId(limitId);
+      allow delete: if hasPermission('MANAGE_APP_CONFIG') && isValidId(limitId);
     }
 
-    // --- ADMIN REGISTRY (STRICTLY ADMIN-ONLY) ---
-    match /admins/{adminUid} {
-      allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || isAdmin());
-      allow list: if isAdmin();
-      allow create: if isAdmin() &&
-        isValidId(adminUid) &&
-        incoming().keys().hasAll(['email', 'createdAt']) &&
-        incoming().keys().hasOnly(['email', 'createdAt']) &&
-        isValidAdminRecord(incoming());
-      allow update: if isAdmin() &&
-        isValidId(adminUid) &&
-        isValidAdminRecord(incoming()) &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['email']);
-      allow delete: if isAdmin() && isValidId(adminUid);
+    // --- GLOBAL APP CONFIG (MAINTENANCE, FEATURE TOGGLES, LIVE AI SYSTEM PROMPT) ---
+    match /appConfig/{configId} {
+      allow get: if isSignedIn() && isValidId(configId);
+      allow list: if false;
+
+      allow create: if hasPermission('MANAGE_APP_CONFIG') &&
+        isValidId(configId) &&
+        incoming().keys().hasAll(['maintenanceMode', 'maintenanceMessage', 'imageGenEnabled', 'photoSolverEnabled', 'notesEnabled', 'systemPrompt', 'updatedBy', 'updatedAt']) &&
+        incoming().keys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'imageGenEnabled', 'photoSolverEnabled', 'notesEnabled', 'systemPrompt', 'updatedBy', 'updatedAt']) &&
+        isValidAppConfig(incoming());
+
+      allow update: if hasPermission('MANAGE_APP_CONFIG') &&
+        isValidId(configId) &&
+        isValidAppConfig(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'imageGenEnabled', 'photoSolverEnabled', 'notesEnabled', 'systemPrompt', 'updatedBy', 'updatedAt']);
+
+      allow delete: if isSuperOwner() && isValidId(configId);
+    }
+
+    // --- PRIVATE CUSTOM RANKS (STRICTLY OWNER-WRITABLE; COMPLETELY HIDDEN FROM NORMAL USERS) ---
+    match /customRanks/{rankId} {
+      allow list: if isSuperOwner();
+      allow get: if isValidId(rankId) && (
+        isSuperOwner() || (
+          isSignedIn() &&
+          exists(/databases/$(database)/documents/userRoles/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/userRoles/$(request.auth.uid)).data.rankId == rankId
+        )
+      );
+
+      allow create: if isSuperOwner() &&
+        isValidId(rankId) &&
+        incoming().keys().hasAll(['name', 'badgeColorHex', 'permissions', 'systemDefault', 'updatedBy', 'updatedAt']) &&
+        incoming().keys().hasOnly(['name', 'badgeColorHex', 'permissions', 'systemDefault', 'updatedBy', 'updatedAt']) &&
+        isValidCustomRank(incoming());
+
+      allow update: if isSuperOwner() &&
+        isValidId(rankId) &&
+        isValidCustomRank(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'badgeColorHex', 'permissions', 'systemDefault', 'updatedBy', 'updatedAt']);
+
+      allow delete: if isSuperOwner() && isValidId(rankId);
+    }
+
+    // --- PRIVATE USER ROLE ASSIGNMENTS (STRICTLY OWNER-MANAGED; SELF-GET ONLY FOR RBAC ENFORCEMENT) ---
+    match /userRoles/{targetUid} {
+      allow list: if isSuperOwner();
+      allow get: if isSignedIn() && isValidId(targetUid) && (isSuperOwner() || request.auth.uid == targetUid);
+
+      allow create: if isSuperOwner() &&
+        isValidId(targetUid) &&
+        incoming().keys().hasAll(['userId', 'email', 'rankId', 'rankName', 'updatedBy', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'email', 'rankId', 'rankName', 'badgeColorHex', 'updatedBy', 'updatedAt']) &&
+        isValidUserRoleAssignment(incoming(), targetUid);
+
+      allow update: if isSuperOwner() &&
+        isValidId(targetUid) &&
+        isValidUserRoleAssignment(incoming(), targetUid) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['userId', 'email', 'rankId', 'rankName', 'badgeColorHex', 'updatedBy', 'updatedAt']);
+
+      allow delete: if isSuperOwner() && isValidId(targetUid);
     }
   }
 }
