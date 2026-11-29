@@ -307,15 +307,6 @@ class ChatViewModel(
                     sources = finalSources
                 ).getOrNull().orEmpty()
 
-                if (storageThreadId.isNotBlank()) {
-                    repository.updateChatThreadActivity(
-                        userId = currentUserId,
-                        threadId = storageThreadId,
-                        preview = finalAnswer.take(140),
-                        incrementBy = 2L
-                    )
-                }
-
                 _composerState.update {
                     it.copy(
                         isGenerating = false,
@@ -325,34 +316,54 @@ class ChatViewModel(
                     )
                 }
                 _latestCompletedReply.value = (savedReplyId.ifBlank { "reply_${System.currentTimeMillis()}" }) to finalAnswer
+
+                if (storageThreadId.isNotBlank()) {
+                    viewModelScope.launch {
+                        repository.updateChatThreadActivity(
+                            userId = currentUserId,
+                            threadId = storageThreadId,
+                            preview = finalAnswer.take(140),
+                            incrementBy = 2L
+                        )
+                    }
+                }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Gemini study response timed out", e)
+                val detail = e.message?.trim().takeIf { !it.isNullOrBlank() }
                 _composerState.update {
                     it.copy(
                         isGenerating = false,
                         streamingReply = "",
                         streamingSources = emptyList(),
-                        errorMessage = "Response timed out. Please try again."
+                        errorMessage = if (detail != null) {
+                            "Request timed out after 60s: $detail"
+                        } else {
+                            "Request timed out after 60 seconds. Please check your internet connection and try again."
+                        }
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Study chat failed", e)
-                val friendlyError = when {
-                    webSearchEnabled && AiStudyRepository.isQuotaOrRateLimitError(e) ->
-                        "Live Web Search quota limit reached. Please turn off Live Web Search or wait 1 minute and try again."
-                    AiStudyRepository.isQuotaOrRateLimitError(e) ->
-                        "Free tier rate limit reached. Please wait 1 minute and try again."
-                    else -> e.localizedMessage ?: "Failed to get AI explanation."
-                }
+                val exactError = AiStudyRepository.formatExactApiError(e, webSearchEnabled)
                 _composerState.update {
                     it.copy(
                         isGenerating = false,
                         streamingReply = "",
                         streamingSources = emptyList(),
-                        errorMessage = friendlyError
+                        errorMessage = exactError
                     )
+                }
+            } finally {
+                if (_composerState.value.isGenerating) {
+                    _composerState.update {
+                        it.copy(
+                            isGenerating = false,
+                            streamingReply = "",
+                            streamingSources = emptyList()
+                        )
+                    }
                 }
             }
         }

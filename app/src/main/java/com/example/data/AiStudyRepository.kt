@@ -7,14 +7,17 @@ import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestOptions
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
@@ -41,6 +44,7 @@ class AiStudyRepository {
         private const val TAG = "AiStudyRepository"
         const val PRIMARY_FREE_MODEL = "gemini-3.8-flash"
         const val FALLBACK_FREE_MODEL = "gemini-3.8-flash"
+        private const val REQUEST_TIMEOUT_MS = 60_000L
         private const val POLLINATIONS_BASE_URL = "https://image.pollinations.ai/prompt/"
         private const val MAX_IMAGE_BYTES = 15 * 1024 * 1024 // 15 MB safety cap
 
@@ -54,6 +58,22 @@ class AiStudyRepository {
                     msg.contains("rate limit") ||
                     msg.contains("too many requests") ||
                     msg.contains("429")
+            }
+        }
+
+        fun formatExactApiError(t: Throwable, webSearchEnabled: Boolean): String {
+            if (webSearchEnabled && isQuotaOrRateLimitError(t)) {
+                return "Live Web Search quota limit reached. Please turn off Live Web Search or wait 1 minute and try again."
+            }
+            val directMsg = t.message?.trim().orEmpty()
+            val cause = t.cause
+            val causeMsg = cause?.message?.trim().orEmpty()
+            return when {
+                directMsg.isNotEmpty() && causeMsg.isNotEmpty() && !directMsg.contains(causeMsg) ->
+                    "$directMsg ($causeMsg)"
+                directMsg.isNotEmpty() -> directMsg
+                causeMsg.isNotEmpty() -> "${t.javaClass.simpleName}: $causeMsg"
+                else -> "${t.javaClass.simpleName}: Failed to get AI response."
             }
         }
     }
@@ -76,6 +96,7 @@ class AiStudyRepository {
         val key = StudyModelKey(modelName, fullInstruction, enableWebSearch)
         studyTutorModels[key]?.let { return it }
 
+        val requestOpts = RequestOptions(timeoutInMillis = REQUEST_TIMEOUT_MS)
         val model = if (enableWebSearch) {
             Firebase.ai.generativeModel(
                 modelName = modelName,
@@ -85,7 +106,8 @@ class AiStudyRepository {
                 tools = listOf(Tool.googleSearch()),
                 systemInstruction = content {
                     text(fullInstruction)
-                }
+                },
+                requestOptions = requestOpts
             )
         } else {
             Firebase.ai.generativeModel(
@@ -95,10 +117,10 @@ class AiStudyRepository {
                 },
                 systemInstruction = content {
                     text(fullInstruction)
-                }
+                },
+                requestOptions = requestOpts
             )
         }
-        // Keep cache bounded
         if (studyTutorModels.size >= 8) {
             studyTutorModels.clear()
         }
@@ -110,14 +132,12 @@ class AiStudyRepository {
         val base = customSystemPrompt.trim().ifBlank { DEFAULT_ANSH_SYSTEM_PROMPT }
         return buildString {
             append(base)
-            append("\n\nMANDATORY PLATFORM RULES (ALWAYS ENFORCED):\n")
-            append("- Tone: Always speak with complete respect, politeness, and kindness.\n")
-            append("- Safety: Strictly refuse any illegal, harmful, abusive, dangerous, or unethical request without exception.\n")
-            append("- Exact Language & Script Matching: Detect the user's exact language and script (English, Hindi Devanagari, Hinglish Latin, Bengali, Tamil, etc.) and always reply in that exact same language and script.\n")
+            append("\n\nResponse Guidelines:\n")
+            append("- Be polite, respectful, and strictly refuse harmful or illegal requests.\n")
+            append("- Always reply in the user's exact language and script.\n")
+            append("- Keep greetings and simple replies brief and friendly; give accurate, step-by-step explanations for math, homework, and study questions.")
             if (enableWebSearch) {
-                append("- Accuracy & Web Verification: Use Google Search whenever unsure, needing up-to-date/real-time info, or verifying facts. For math and study problems, verify every step and formula carefully before concluding. Never guess.")
-            } else {
-                append("- Accuracy: Double-check all facts, formulas, and math calculations step-by-step before giving the final answer. Never guess; if you are unsure of recent real-time events, politely suggest enabling Live Web Search.")
+                append("\n- Use Google Search when needed to verify facts or retrieve recent information.")
             }
         }
     }
@@ -134,7 +154,8 @@ class AiStudyRepository {
                         "Convert student notes into crisp, memorable bullet points starting with '• '. " +
                         "Highlight key definitions, formulas, dates, and exam-ready takeaways. Strictly refuse harmful or illegal content."
                 )
-            }
+            },
+            requestOptions = RequestOptions(timeoutInMillis = REQUEST_TIMEOUT_MS)
         )
 
     private val primarySummarizerModel by lazy { createSummarizerModel(PRIMARY_FREE_MODEL) }
@@ -230,7 +251,8 @@ class AiStudyRepository {
                         "- If the Owner is only asking a question about stats/users/config, return an empty 'actions' list and answer accurately from the provided live context.\n" +
                         "- Never fabricate changes that you didn't include in 'actions'."
                 )
-            }
+            },
+            requestOptions = RequestOptions(timeoutInMillis = REQUEST_TIMEOUT_MS)
         )
     }
 
@@ -274,6 +296,7 @@ class AiStudyRepository {
             }
             text(effectivePrompt)
         }
+        val requestContents = historyContent + inputContent
 
         val modelsToTry = listOf(PRIMARY_FREE_MODEL, FALLBACK_FREE_MODEL).distinct()
         var lastError: Exception? = null
@@ -290,10 +313,9 @@ class AiStudyRepository {
                     customSystemPrompt = customSystemPrompt,
                     enableWebSearch = enableWebSearch
                 )
-                val chat = model.startChat(history = historyContent)
 
-                withTimeout(65_000L) {
-                    chat.sendMessageStream(inputContent).collect { chunk ->
+                withTimeout(REQUEST_TIMEOUT_MS) {
+                    model.generateContentStream(requestContents).collect { chunk ->
                         val part = chunk.text.orEmpty()
                         if (part.isNotEmpty()) {
                             accumulated.append(part)
@@ -334,6 +356,13 @@ class AiStudyRepository {
                     }
                 }
                 return@flow
+            } catch (e: TimeoutCancellationException) {
+                // If tokens were already streamed before timeout, gracefully complete with received text
+                if (emittedAny && accumulated.isNotBlank()) {
+                    Log.w(TAG, "Stream timed out after receiving partial text; completing cleanly")
+                    return@flow
+                }
+                throw e
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -350,21 +379,14 @@ class AiStudyRepository {
         if (lastError != null) {
             throw mapFriendlyAiError(lastError, enableWebSearch)
         }
-    }
+    }.flowOn(Dispatchers.IO)
 
     private fun mapFriendlyAiError(e: Exception, enableWebSearch: Boolean): Exception {
-        if (isQuotaOrRateLimitError(e)) {
-            return if (enableWebSearch) {
-                IllegalStateException(
-                    "Live Web Search quota limit reached. Please turn off Live Web Search or wait 1 minute and try again.",
-                    e
-                )
-            } else {
-                IllegalStateException(
-                    "Free tier rate limit reached. Please wait 1 minute and try again.",
-                    e
-                )
-            }
+        if (enableWebSearch && isQuotaOrRateLimitError(e)) {
+            return IllegalStateException(
+                "Live Web Search quota limit reached. Please turn off Live Web Search or wait 1 minute and try again.",
+                e
+            )
         }
         return e
     }
@@ -373,7 +395,7 @@ class AiStudyRepository {
         instruction: String,
         recentHistory: List<AdminAssistantMessage>,
         liveContextSummary: String
-    ): AdminAssistantPlan {
+    ): AdminAssistantPlan = withContext(Dispatchers.IO) {
         val prompt = buildString {
             append("LIVE APP STATE CONTEXT:\n")
             append(liveContextSummary)
@@ -387,7 +409,7 @@ class AiStudyRepository {
         }
 
         val response = try {
-            withTimeout(60_000L) {
+            withTimeout(REQUEST_TIMEOUT_MS) {
                 primaryAdminAssistantModel.generateContent(prompt)
             }
         } catch (e: CancellationException) {
@@ -395,7 +417,7 @@ class AiStudyRepository {
         } catch (e: Exception) {
             if (FALLBACK_FREE_MODEL == PRIMARY_FREE_MODEL) throw mapFriendlyAiError(e, enableWebSearch = false)
             Log.w(TAG, "Primary admin model $PRIMARY_FREE_MODEL failed; falling back to $FALLBACK_FREE_MODEL", e)
-            withTimeout(60_000L) {
+            withTimeout(REQUEST_TIMEOUT_MS) {
                 fallbackAdminAssistantModel.generateContent(prompt)
             }
         }
@@ -403,7 +425,7 @@ class AiStudyRepository {
         val rawJson = response.text?.trim()
             ?: throw IllegalStateException("Admin AI Assistant returned an empty response.")
 
-        return parseAdminAssistantPlan(rawJson)
+        parseAdminAssistantPlan(rawJson)
     }
 
     private fun parseAdminAssistantPlan(rawJson: String): AdminAssistantPlan {
@@ -450,7 +472,7 @@ class AiStudyRepository {
         return AdminAssistantPlan(reply = reply, actions = actions)
     }
 
-    suspend fun summarizeNotes(title: String, noteContent: String): String {
+    suspend fun summarizeNotes(title: String, noteContent: String): String = withContext(Dispatchers.IO) {
         val prompt = buildString {
             if (title.isNotBlank()) {
                 append("Topic: ").append(title.trim()).append("\n\n")
@@ -459,7 +481,7 @@ class AiStudyRepository {
             append(noteContent.trim())
         }
         val response = try {
-            withTimeout(60_000L) {
+            withTimeout(REQUEST_TIMEOUT_MS) {
                 primarySummarizerModel.generateContent(prompt)
             }
         } catch (e: CancellationException) {
@@ -470,7 +492,7 @@ class AiStudyRepository {
             }
             Log.w(TAG, "Primary summarizer $PRIMARY_FREE_MODEL failed; falling back to $FALLBACK_FREE_MODEL", e)
             try {
-                withTimeout(60_000L) {
+                withTimeout(REQUEST_TIMEOUT_MS) {
                     fallbackSummarizerModel.generateContent(prompt)
                 }
             } catch (fallbackErr: CancellationException) {
@@ -479,14 +501,14 @@ class AiStudyRepository {
                 throw mapFriendlyAiError(fallbackErr, enableWebSearch = false)
             }
         }
-        return response.text?.trim()?.takeIf { it.isNotEmpty() }
+        response.text?.trim()?.takeIf { it.isNotEmpty() }
             ?: throw IllegalStateException("Gemini returned an empty summary.")
     }
 
     suspend fun generateEducationalImage(
         prompt: String,
         aspectOption: ImageAspectOption
-    ): Bitmap? = withTimeout(60_000L) {
+    ): Bitmap? = withTimeout(REQUEST_TIMEOUT_MS) {
         withContext(Dispatchers.IO) {
             val cleanPrompt = prompt.trim().take(500)
             require(cleanPrompt.isNotEmpty()) { "Prompt cannot be empty." }
@@ -514,8 +536,8 @@ class AiStudyRepository {
         while (redirects <= maxRedirects) {
             val connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 25_000
-                readTimeout = 50_000
+                connectTimeout = 60_000
+                readTimeout = 60_000
                 instanceFollowRedirects = true
                 setRequestProperty("User-Agent", "AnshAIChat-Android/1.0")
                 setRequestProperty("Accept", "image/*")
