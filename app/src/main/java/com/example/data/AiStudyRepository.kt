@@ -39,8 +39,8 @@ class AiStudyRepository {
 
     companion object {
         private const val TAG = "AiStudyRepository"
-        const val PRIMARY_FREE_MODEL = "gemini-2.5-flash-lite"
-        const val FALLBACK_FREE_MODEL = "gemini-2.5-flash"
+        const val PRIMARY_FREE_MODEL = "gemini-3.8-flash"
+        const val FALLBACK_FREE_MODEL = "gemini-3.8-flash"
         private const val POLLINATIONS_BASE_URL = "https://image.pollinations.ai/prompt/"
         private const val MAX_IMAGE_BYTES = 15 * 1024 * 1024 // 15 MB safety cap
 
@@ -275,7 +275,7 @@ class AiStudyRepository {
             text(effectivePrompt)
         }
 
-        val modelsToTry = listOf(PRIMARY_FREE_MODEL, FALLBACK_FREE_MODEL)
+        val modelsToTry = listOf(PRIMARY_FREE_MODEL, FALLBACK_FREE_MODEL).distinct()
         var lastError: Exception? = null
 
         for ((index, modelName) in modelsToTry.withIndex()) {
@@ -393,6 +393,7 @@ class AiStudyRepository {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (FALLBACK_FREE_MODEL == PRIMARY_FREE_MODEL) throw mapFriendlyAiError(e, enableWebSearch = false)
             Log.w(TAG, "Primary admin model $PRIMARY_FREE_MODEL failed; falling back to $FALLBACK_FREE_MODEL", e)
             withTimeout(60_000L) {
                 fallbackAdminAssistantModel.generateContent(prompt)
@@ -464,6 +465,9 @@ class AiStudyRepository {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (FALLBACK_FREE_MODEL == PRIMARY_FREE_MODEL) {
+                throw mapFriendlyAiError(e, enableWebSearch = false)
+            }
             Log.w(TAG, "Primary summarizer $PRIMARY_FREE_MODEL failed; falling back to $FALLBACK_FREE_MODEL", e)
             try {
                 withTimeout(60_000L) {
